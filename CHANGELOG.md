@@ -4,10 +4,91 @@
 
 ---
 
-## [1.8.0] (2026-11-15)
+## [Unreleased]
 
-本版主题:**新增 DuMate 百度搭子与 Meoo 秒悟两条产品线（DuMate：本机导入 / 扫码登录 / 硬切换 / 积分额度全链路；Meoo：CLI 控制面 API + OAuth PKCE 回环 + 增量核验签到）+ Loomy 邀请码同步 + Trae Linux/macOS 本机导入与同机多账号签到修复**.
-Theme: **Two new product lines — DuMate (Baidu companion) and Meoo (independent line: CLI control-plane API + OAuth PKCE loopback + incremental-verification check-in) — plus Loomy invite-code sync and Trae Linux/macOS local import & same-machine multi-account check-in fixes**.
+本版主题:**新增千问办公（Qwen Work）独立产品线——国内/国际双线全量接入（设备码登录 + 本机凭据导入 + 账号切换 + RT 轮换自动同步 + 双主题图标 + 10Router access-only 同步）**.
+
+- **新增千问办公产品线（qoderwork 同源实锤）**：千问办公与 Qoder 是同一套客户端代码（内部名 `qoderwork`——versions.json、日志 `biz_variant`、asar 内 `qoderRequestTimeoutMs` 三处实锤），按 Qoder 模式全量接入。双 provider：`qwenwork`（国际，gateway.qwenwork.ai）/ `qwenwork-cn`（国内，gateway.qwenwork.cn），协议细节与 10router open-sse 双源互证：
+  - **登录三线**：**设备码授权**（Qoder 同款 PKCE + nonce + machine_id；与 Qoder 的差异一处——authUrl 必带 `client_id` + `redirect_uri`，client_id 是 UUID 常量而非产品名字符串，来自真机登录日志；poll 对 202/404/200 空 body 一律视为 pending）；**本机导入**（解密 `%APPDATA%\QwenWorkCN\auth-v2.dat`，Electron safeStorage v10，DPAPI codec 与 Qoder 同构；legacy `auth.dat` 是 SDK 占位符，不作登录依据）；浏览器登录成功即带完整 auth-v2 快照，账号落库即可切换。
+  - **账号切换**：整份 auth-v2.dat 快照写回客户端（防丢号：切换前先把本机当前登录回写账号库；force 先关客户端再写，切完自动拉起；快照路径失效时按 Qoder 口径报错指引重新导入，绝不盲写其他位置）。快照校验对齐客户端 `isValidWebIdentityData` 硬校验（loginMethod=browser / refreshStrategy=oauth_web_identity / identityVersion / loginDeviceId 缺一不可，浏览器登录侧由 `buildAuthSnapshot` 补全）。过期语义与 Qoder 不同：**access token（约 7 天）过期才硬拦（staleAuth），refresh_token 过期只 warn**——千问办公的 RT（ory_rt_）单次轮换且约 1 小时寿命，硬拦会把所有闲置快照判死。
+  - **RT 轮换自动同步**：/api/status 轮询按 uid 把客户端运行中的最新快照回写账号库（token 变了才写、顶层 token/refreshToken/expiresAt 一并对齐），切换快照不再 1 小时作废。
+  - **配额**：`account-context` 一次取全（user / plan / quota / page），个人版积分余额制（total/used 为 null，remaining=剩余积分）；**无签到口径**（asar 里的 `daily-credit-notice/claim` 语义未实锤，暂不接入，CHECKIN_PRODUCTS 不含）。
+  - **面板**：仪表盘专属卡片（剩余积分合计 + 有效套餐 + 国内/国际客户端分两行如实显示——两个客户端可能各登各号，不再沿用 find 首个命中的口径）；产品页国际/国内地区筛选；**双主题图标**（浅色=国际白底绿标 / 深色与 brutal=国内绿底白标，CSS 按 data-theme 切显隐，hide 规则必须 !important 压过 `.nav .nav-mark-img` 的 display——test.1 真机两图并排事故）；「打开客户端」双版本弹窗选择（用户双版本同装场景）+ 切换后自动拉起；EMPTY_TIP / LOCAL_HINT / 四语 i18n。
+  - **10Router 同步**：`TENROUTER_PROVIDER_MAP` 新增 qwenwork / qwenwork-cn 渠道（10R 原生支持）；`ROTATING_RT_SYNC_PROVIDERS` 同步剥 rt 只推 access（ory_rt_ 单次轮换下两副本必互杀，meoo test.12 口径）；额度卡推送无 10R 原生拉取、无双计风险。
+- **自证测试与真机验证**：新增 test/qwenwork-switch.test.js（stale 拦截 / RT 过期 warn / 字段校验 / alreadyActive / buildAuthSnapshot 回环）与 test/qwenwork-detect.test.js（版本子目录布局 / 双版本目录不混淆 / auth.dat 不作登录依据）+ smoke 用例；真机双线 e2e 全通（CN 2.1.0-26111906 / INTL 2.0.0-26111901 的探测、DPAPI 解密、userinfo、配额拉取走 CD 真实代码路径）。
+- **自审修复（打包前代码审查 10 项）**：导出白名单补 `qwenwork`（此前「QwenWork（全部）」静默导出全部产品线账号）；设备码轮询 200 空 body / 非 JSON 一律 pending（线上网关实测有 200 空 body，不中止登录）、`expires_at` 数值毫秒先 `normalizeExpiry` 再进快照（原样进 `Date.parse` 判 NaN，设备码登录的账号永远切不进客户端）；切换的运行检测/强杀按 provider 取自家 exe（双客户端各登各号不再互杀）；注册表兜底正则按 installName 构造（`QwenWorkCN 2.1.0` 不再漏检）+ 目录按路径段精确归属（`QwenWork` 是 `QwenWorkCN` 前缀，子串匹配互相误收）；额度卡拉取失败回退 `quotaSnapshot` 保数字、仅鉴权失效（401/403）出文字卡（crowllm 钱包同口径）；quota-refresh 渠道族正则补 `qwenwork-cn|qwenwork|crowllm`（长前缀在前，停推的卡不再被 10R 刷新按钮复活）；biz/团队账号 `remaining:null` 按 `total-used` 兜底（10R 同接口口径，不再 800 积分显示成 0 并误判用尽）；「打开客户端」版本目录按 semver 段 + 数字 build 后缀排序（字典序 2.9.0 会压过 2.10.0，同版本不同 build 判等落回 readdir 顺序）；仪表盘国内/国际客户端行各取各的 signedIn（此前共用全局 OR，未登录的一行误显「未导入的账号」）。
+- **面板**：标签栏 logo 直接拖动排序——nav 按钮可拖拽、横向按指针 X 判插入前后（dash 主页签固定），顺序落同一份 `compOrder`（qd_comp_order），仪表盘产品卡 / 组件设置 chips / 标签栏三处同步。
+- **ZCode 定时计划按周几排**：每日定时从单一「每天 HH:MM」升级为 7 天各一刻（`dailyPlanWeek[0..6]` = 周一..周日，null = 该日不排，落 zcode-net.json）——周末集成在 WEEKEND BUILD 活动里不用排，周一~四 20:00、周五 22:00 各行各配。老配置迁移为七天同刻行为不变；时钟按周计划扫下一个未来槽位（跨周/跨年），补跑口径不变（1h 钳制唤醒 + due 判定，只在当天有槽时放行）；弹窗七天时间行 + 保存定时、状态徽章/顶栏/仪表盘横幅按同刻分组显示（全周同刻回退「每天 HH:MM」）；四语 i18n。
+- **修复 CrowLLM 额度卡赠送额度双倍计算**：余额行的 balanceUsd 已含赠送（paid+earned），赠送拆分行未标 `detailOnly` 被 10R 的加性池再算一遍 → 卡面 219.98 实际只有 109.99（2026-11-23 用户报）。拆分行补 `detailOnly: true` 对齐 longcat 的 summary+detail 模式——卡面大数回到真实钱包余额，赠送额度仍在逐包明细里可见。
+
+## [1.8.3] (2026-11-21)
+
+本版主题:**新增 Croli 独立产品线（本机凭据直读 + 每日签到 + Clerk OAuth PKCE + Google 登录槽 + 邀请体系全链路）+ CrowLLM 钱包中继（会话槽 JWT 静默续期全自动）+ 用量同步新增 croli 来源（Croli IDE 逐轮账本）与 zcode 死表检测 + OAuth 轮换令牌的 access-only 同步策略**.
+Theme: **New Croli product line (local credential direct-read + daily check-in + Clerk OAuth PKCE + Google login slot + full invite pipeline) + CrowLLM wallet relay (session-slot JWT silent renewal, fully automatic) + usage sync gains the croli source (Croli IDE per-turn ledger) and zcode dead-table detection + access-only sync policy for rotating OAuth tokens**.
+
+- **新增 Croli 独立产品线**：Croli（croli.net）全链路接入——
+  - **登录三线**：本机凭据直读（`%APPDATA%\Croli\auth.json`，官方 sidecar 自动续期）+ **Clerk OAuth PKCE**（Google / GitHub / 邮箱，授权窗默认无痕、槽位可选；换票校验按 RFC 6749 对 token_type 大小写不敏感——Clerk 返回小写 `bearer` 的根因实锤修复）+ Google 登录槽（授权窗持久分区记住上游 Google 会话，扩展四线共享：croli / trae-intl / minimax-global / qoder，右上角统一管理入口）；
+  - **每日签到**：`credits/v1/ops/checkin`（+100，连签加成服务端自记）——签到徽标「今日已领 +100 · 连续 N 天」，连签天数双计数修复（首签不再显示「连续 2 天」）、领取徽标按业务日界翻日（26h 窗口翻车修复）；
+  - **邀请体系**：邀请码兑换 / 我的邀请码（+2500/+3000 双向奖励、错误码人话化、奖励说明胶囊化、脚注按账号覆盖）+ 面板登录窗落地页五码邀请池随机轮换（同 Loomy/DuMate/M meoo 口径）；
+  - **凭据真话化**：续期失败如实标注（凭据状态列）、账号名用 Clerk userinfo 真实身份。
+- **新增 CrowLLM 钱包中继（会话槽 JWT 静默续期，B 方案全自动）**：crowllm.com 的钱包端点只认登录签发的 15 分钟 JWT 且无任何服务端续期路径（无 session Cookie、无刷新端点、无令牌生成、密码登录带 Turnstile——全部实测）。CD 以会话槽落地：persist 分区的 GitHub 会话让 SPA 静默重跑 OAuth，CDP 拦 XHR `Authorization` 头摘 JWT → daemon 实时拉 `/api/user/self`（`earned_quota`/`quota` 字段映射对齐真实会话）→ 推 10Router 免费额度页出卡（`余额 (USD)` / `赠送额度 (USD)` 行名对齐 10R 的单位小字约定）；**14 分钟定时重放**让推卡轮永远拿得到活 JWT，面板「网页会话」行的刷新按钮即开窗静默续期；捕获/探活痕迹生命周期闭环（自动重放成功后红点自动翻绿）。
+- **用量同步：新增 croli 来源 + zcode 死表检测**——
+  - **croli 来源**：读 `%APPDATA%\Croli\croli.db` 的 `token_usage_turn`（Croli IDE 逐轮账本，实测 347M tokens / 1042 轮与面板逐位一致）——provider 固定 `croli`、模型走字段、`turn_key` 库内去重、毫秒级时间戳对齐 10R 导入签名；不经 10R 无重复记账风险。sourcesVersion 4（旧配置快照自动并入新来源）；
+  - **zcode 死表检测**：ZCode 0.16.9 起 `model_usage` 零落库（会话移内存事件流），来源静默为空近一个月无人知——最后记录超 7 天时同步摘要显式提示。
+- **OAuth 轮换令牌的 access-only 同步策略**：单次使用制 refresh token 的双副本必然互杀（meoo test.12 事故的机制沉淀）——croli 同步只推 accessToken（refreshToken 剥空）、刷新权收敛在 CD、token 变化后 30 分钟自动重推（成败都记基准防轰炸）；机制注释沉淀进同步映射表，判别口诀「rt 可复用才全量同步」。
+- **面板布局与性能**：Croli 卡「客户端当前」徽章挪到积分行右侧（累计池无「已用」概念，原「已用 0 / 共 X」死信息位置腾出）、签到徽章不再被挤换行；日志轮与状态轮渲染减负（签名对比跳过重画 + 后台不画）——「卡一下」第一刀。
+- **Meoo 登录窗邀请码池（2026-11-20 用户提案）**：网页会话登录窗的落地页随机轮换维护者邀请码（三个 `meoo.com/?inviteCode=…`，同 Loomy/DuMate 邀请码池口径）——新账号经登录窗注册即归因到对应码；老账号登录该参数无副作用。
+- **ZCode / Google SSO 系列修复**：「停止运行」只停单次窗口（每日定时计划不再连坐，推翻 11-17 联动）；单次窗口状态灯显性化（手动启用/停止边界）；槽状态语义澄清（「有会话」≠「授权已完成」）；Google 图标归一 Lucide 描边风。
+- **i18n**：crollm / croli 线全部用户面文案补齐四语词典（en/zh-TW/ja/ko 各 +31 词条），面板与运行时中文文案零漏网。
+
+## [Unreleased]
+
+## [1.8.2] (2026-11-20)
+
+本版主题:**账号凭据静态加密（AES-256-GCM + safeStorage/DPAPI，回应「凭据收割」误伤讨论）+ 双实例双服务防线 + CLI 系统托盘（与 10Router 对齐）+ 会话池修复定版（连字符站点槽位失效 / 槽位 9→6 / 槽 1 徽章）**.
+Theme: **Account-credential at-rest encryption (AES-256-GCM + safeStorage/DPAPI, responding to the "credential harvesting" false-positive discussion) + dual-instance dual-serving guard + CLI system tray (aligned with 10Router) + session-pool fixes finalized (hyphenated site ids / slots 9→6 / slot-1 badge)**.
+
+- **会话徽章对槽 1 也显示（2026-11-19 用户实测「会话 1 没有徽章」）**：daemon 侧老行已归一 cookieSlot=1，面板「>1 才显示」的旧条件让主号所在槽反而没标——会话池显式化后 1 号也是身份，网页会话页与免费额度页两处徽章条件统一改为 ≥1。
+- **双实例双服务防线（2026-11-19 用户机器实测事故的结构性修复）**：卸载前机器上共存着 0.9.1 npm 全局 daemon 与 1.8.2-test.1 桌面版——Windows 上 0.0.0.0 通配绑定与 127.0.0.1 精确绑定**共存不触发 EADDRINUSE**，两代版本同时服务同一端口、混写同一数据目录（托盘显示 v0.9.1 而面板显示 test.1 的怪象即此成因）。现 daemon listen 成功后**自探回环**：应答方 version 与自己不一致 = 端口被异版本实例占着，立即换端口重试（受 100 次上限与随机端口回退约束），绝不与其双服务；桌面壳对端口漂移弹通知明示「疑似旧版本实例共存，建议卸载」。E2E 验证：假 0.9.1 占位 → 新 daemon 自动漂移 +1 并以自身版本应答。
+- **CLI 系统托盘（npm 安装形态与 10Router 对齐，2026-11-19 用户提案）**：`creditdaddy daemon` 前台跑或 `--tray` 显式开启时挂系统托盘——菜单：打开面板 / **立即领取全部**（直达 /api/checkin）/ 开机自启开关 / 退出。Windows 走 PowerShell NotifyIcon（零二进制、杀软友好，任务栏图标随系统明暗主题切换单色字形），macOS/Linux 懒装 systray2 到数据目录 runtime/（npm 发布包不携带签名 Go 二进制，同款杀软误报防线；装不上时托盘静默降级、daemon 照常）。开机自启三平台落地（Windows 启动目录 VBS 隐藏直启 / macOS LaunchAgent plist 含 launchd 自杀规避 / Linux XDG autostart）。移植自 10Router 同族实现（AGPL-3.0 双向移植免许可记账），CD 侧 ESM 化 + i18n 并入面板四语词典。托盘为增强能力：初始化失败只打一条日志，daemon 不受影响。
+- **ZCode 过期资源包不再挂卡（2026-11-19 用户实测「过期了就不应该显示，有时还展示已领取」）**：服务端 balances 不清理过期行（expire_at 已过仍返 remaining=3 亿），全量映射让面板一直展示已失效额度、还能配上旧的「已领取」徽章。现 one_time 包 expire_at 已过即过滤（balances 与 plans 派生两条路径同口径）；周期包的 period_end 是重置点不算过期，不过滤。empty 语义保持「上游无活动」——被过滤时面板显示「无可用额度」而非空卡。回归钉：过期丢弃/未过期保留/周期保留/派生路径同过滤。
+- **账号凭据静态加密（纵深防御，2026-11-19 用户立项；回应社区「凭据收割」误伤讨论）**：桌面版下 accounts.json 从「0600 明文」升级为 AES-256-GCM 信封——32B 随机密钥由 safeStorage（Windows=DPAPI 绑当前系统用户）加密存 userData/secret.key，明文只活在内存；壳与同进程 daemon 共享同一份 store.js 模块实例，注入一次全链生效。CLI/NAS 实例无密钥来源：读到密文明示报错指路（不静默清空不丢数据），写侧保持明文现状零回归；历史明文文件兼容读（首次保存时才升级为信封）；.bak 备份随主文件同形态（密文环境不产生第二份明文）；GCM 认证标签守护完整性（篡改必失败）。安全模型诚实口径：本机被攻破 = 一切加密白搭——此增强防的是「文件被拷走」（他人拿到密文 + 无当前用户会话 = 解不开），不是替代系统安全。
+- **会话池槽位上限 9 → 6（2026-11-19 用户定版「9 个太多了，6 个合适」）**：面板池渲染/选择器候选/边界归一、daemon capture 端点守卫（slot>6 归 1）、桌面壳 persistKey 白名单与槽号解析（-s[2-6]）双侧同步收紧；已落盘的槽 7-9 行按越界口径自然归 1（与槽 1 原位轮换），无迁移负担。回归钉：全表钉改 2/5/6 边界 + 槽 7 显式归 1 断言。
+- **Meoo 秒悟余额「定时刷新」补齐（2026-11-19 用户实测「都是手动领取+手动刷新，没有定时刷新」）**：签到定时轮本就覆盖 meoo（端到端验证：调度轮 → checkinMeoo → 领取/已领 → lastResult + 今日已领徽章全链通），真正的缺口在余额快照——meoo 不推卡（no10rSync，10R 侧自消费出卡）被排除在后台推送循环外，快照只在捕获时与手动刷新两个时点更新，定时轮领到的积分不反映到显示。现对齐灵犀口径补「只拉不推」的快照保鲜段：推送循环里 live 拉权益接口落 quotaSnapshot + grants 明细 + 探活痕迹（dead 低频重试同款），余额随循环节奏（默认 60 分钟）自动保鲜，不再手动刷。回归钉：活号快照更新+探活绿、死号探活红+快照不触碰。
+- **会话池「收割后全进会话 1」修复（2026-11-19 用户实测）**：IPC persistKey 白名单正则 `[a-z0-9]+` 不认带连字符的站点 id——`cookie-site-xiaomi-mimo-s2` 被判非法后静默回落 null，登录窗实际开在随机无痕分区、收割 slot 全缺省成 1。MiMo 这类带连字符 id 的站点所有槽都在共用同一个无痕分区，会话 2/3 登录的账号全落会话 1；不带连字符的站点（modelscope 等）才正常。id 段放宽到 `[a-z0-9-]`，并补全表回归钉（每个站点 id 的槽 1/2/5/9 key 必须过 IPC 白名单）。
+- **1.8.1 新改动面健壮性收口**（2026-11-19 审计）：
+  - 自动领取计划弹窗「每日定时」开关加**在飞护栏**——连拨开关/连点保存只允许一个 PUT，重叠请求响应乱序会把开关从用户手指下拽回旧状态；护栏期间控件禁用，`finally` 必恢复；
+  - 「网页版」开登录窗与会话清除两处 **IPC 调用补 try/catch**——调用点不 await，IPC 抛错（应用退出中/窗创建失败）原先是 renderer 未处理 rejection，静默无反馈；
+  - 「立即开跑」**空输入防线**——清空时长输入框时 `Number('') = 0` 恰是合法值「一直运行」，会静默开一个永不自停的窗口；周期/时长就地校验，文案与服务端同串；
+  - `zcode-tick` 补 **nextRunAt 语义回归钉**（1.8.1 修的「设 20:00 显示 13:03」此前无测试）：未到点→今天目标精确相等、过点未跑→≤1h 补跑、已跑→明天同一时刻、停用→null。全量 473/473。
+  - 审计同时确认无需改动：请求体 413 限额与 JSON 防护、`dailyClaimPlan` 读取归一化（坏配置不致 NaN 热循环）、周期/时长服务端钳制、会话收割链路逐层 catch、HTTP 外层兜底。
+
+---
+
+- **领取后余额即时落库（2026-11-20 用户问「这种登录领取的实际完成了吗」）**：meoo 领取返回 balanceAfter 但快照不更新，徽章「今日已领 +2000」与余额「1,990」同框让人怀疑没到账。现签到轮为返回 balanceAfter 的产品随轮落余额快照（meoo），徽章与余额同帧可信。回归钉：领取 +2000 → 快照 1990。
+
+- **收割后列表刷新延迟修复（2026-11-20 用户实测「收割成功了，列表接近 30s 才刷新」）**：收割推送处理器把会话池/免费页的重渲挂在 Promise.allSettled([loadCookieSites, refreshAccountList, loadTrQuotas(true)]) 上，被最慢的 loadTrQuotas(true) 拖住——该接口 force=1 时服务端先内联跑一整轮 pushQuotaCards()（live 拉全部免费站点余额再推卡，几十秒）。现拆链：cookie-site 界面只等 loadCookieSites（亚秒级），账号列表与 10R 额度链并行收尾各刷各的面。
+
+## [1.8.1] (2026-11-18)
+
+本版主题:**许可证随 10Router 转 AGPL-3.0（v1.8.0 及更早维持 MIT 不溯及）+ 网页会话「会话池」Chrome 多 profile 式多登录槽 + ZCode 自动领取每日定时计划与防封号退避 + 守护进程畸形请求防崩**.
+Theme: **License follows 10Router to AGPL-3.0 (v1.8.0 and earlier stay MIT, no retroaction) + web-session "session pool" with per-site login slots + ZCode auto-claim daily schedule & ban-safe captcha backoff + daemon hardening against malformed request lines**.
+
+- **许可证变更（issue #69）**：随 10Router 转 **AGPL-3.0-only**，自 1.8.1 起生效；v1.8.0 及更早版本维持 MIT 不溯及。LICENSE 全文与 10Router 逐字一致（同族互认），头部署名 techysy + decolua 传承链；README 架构说明补 AGPL §13 网络服务条款论证（用户经本机网关调用 = 交互，源码获取义务随之触发）；依赖盘点零 GPL 传染、全兼容。
+- **网页会话「会话池」**：Chrome 多 profile 式凭证管理——每站点 9 个登录槽（槽 1 = 主账号 Google/GitHub、槽 2-9 = 次要账号），Chromium 分区 `persist:cookie-site-<id>`（槽 1）/ `persist:cookie-site-<id>-sN`（槽 2-9）互不串 Cookie；账号归户键并入槽位（同身份同槽归一行、同身份异槽分行）。「网页版」打开时若某站已有 2 个以上在用会话，先弹会话选择器（Chrome profile 切换同款）再开窗；登录窗标题标注「登录（会话 N · 复用）/（无痕窗口）」；会话池管理支持逐槽打开 / 清除 / 重命名（改名持久化进账号备注）。站点提示文案统一压缩到两行以内（超长截断 + 悬浮全文）。
+- **ZCode 自动领取·每日定时计划**：每天 HH:MM 到点自动开跑一轮领取窗口（与手动启用同一条链路，只是到点自动按下那个按钮）；daemon 独立时钟不受自动领取开关影响，进程重启后照走；同业务日去重防重复触发。面板全链路展示「已排 · 下次 <本地时间>」——修复 nextRunAt 此前存的是定时器唤醒时刻（1 小时钳制）且前端直切 UTC 串的问题（用户设 20:00 面板显示 13:03，误读成「没保存上」），现改存真实触发时刻并统一 `fmtTime` 本地化；daemon GET/PUT 直读时钟不再吃 /api/status 的 30 秒缓存，保存后立刻可见实排时刻。
+- **ZCode 自动领取·防封号三件套（用户实测「验证码失败还重复尝试」「无法领取还在重复尝试，有封号风险」）**：验证码两轮全拒后指数退避 30 分钟 → 1 小时 → 2 小时 → 6 小时封顶（防高频失败画像触发风控），成功或 1003 即清零；手动领取绕过暂休与退避（用户的手不被挡，手动被静默吞掉比多打一次 claim 更伤信任）；手动停用连每日定时计划一起关（防隔夜复活继续撞接口，daemon 与面板同一请求联动）。
+- **ZCode 自动领取弹窗重构（用户实测「还是以为必须『保存并启用』才能保存定时」）**：单次窗口与每日定时拆为两张独立卡片、各自保存；每日定时换现代开关——**开关即保存**（开 = 按当前时间排上计划，关 = 取消计划，失败回显 daemon 侧真实状态），「保存定时」专职改时间；状态徽章「已排 · 下次 … / 未排」进卡片标题行；底部孤零零的「取消」移除（关闭走右上角 ✕），「停用」归位单次窗口卡片并改名「停止运行」（运行中才显示；语义不变：停窗口连计划一起关，toast 明示）；横幅与状态灯 tooltip 在已排定时时改说「每日定时已排：每天 HH:MM 自动开跑（已保存即生效，无需『启用』）」，不再以「未开启」打头。
+- **状态灯**：今日全部账号领完 → 黄灯（任务已完成、自动轮实际无事可做的如实表达），tooltip 说明窗口/计划仍挂着、次日刷新后照常。
+- **守护进程防崩（10router#114 同款崩溃面移植）**：畸形请求行（`new URL` 抛错的 request line）不再杀进程——解析前 try/catch 回 400，后续正常请求可达。
+- **测试**：trae-gateway「401 自动拉黑」用例密封化——装有已登录 Trae 客户端且带 HTTPS_PROXY 的机器上，401 后 `readLiveAuth` 读到本机真凭据重试、fetchJsonRace 代理回退真连 trae.cn 拿回真 200（断言 502 必挂、耗时 12.7s）；现 `TRAE_HOME` 指空目录 + 代理环境变量清除 + 代理路径桩抛错，三路封死后全量套件 **472/472** 全绿。
+
+
+
+## [1.8.0] (2026-11-16)
+
+本版主题:**新增 DuMate 百度搭子产品线（本机导入 / 扫码登录 / 硬切换 / 积分额度全链路）+ Meoo 秒悟以网页会话接入（OAuth 独立线试运行一轮后回退——refresh token 单次轮换的跨系统竞争结构性不可行）+ 渠道推送口径收口（渠道列表卡片化）+ 网页会话「最早到期」口径统一 + Loomy 邀请码同步 + Trae Linux/macOS 本机导入与同机多账号签到修复**.
+Theme: **New DuMate product line (local import / QR login / hard switch / full points & quota pipeline) + Meoo joins via web-session capture (the OAuth standalone line ran one iteration and was reverted — the cross-system refresh-token rotation race is structurally unviable) + channel push semantics overhauled (card grid) + unified earliest-expiry wording for web-session rows + Loomy invite-code sync + Trae Linux/macOS local import & same-machine multi-account check-in fixes**.
 
 - **新增 DuMate 百度搭子产品线**：百度搭子个人版全链路接入——
   - **登录三线**：本机导入（同 Loomy 客户端凭据收割）+ **扫码登录**（百度 Passport tangram 二维码流程完整移植：getqrcode 取图转 data URI → unicast 长轮询（scanned/confirming）→ qrbdusslogin 换票（u 单次编码 + SDK 参数补齐 + 单引号 JSON 正则兜底）→ 跟随回跳链拿 bce-sessionid，缺失时 wap 快捷登录链兜底；域感知 cookie 罐只留控制台会话与 Passport 集）+ 浏览器登录（个人版入口）；面板「添加账号」新增「扫码登录」tab（仅 DuMate，默认打开）：二维码展示 + 状态机文案 + 重新获取/取消，弹窗关闭自动中止 daemon 侧会话；
@@ -27,13 +108,21 @@ Theme: **Two new product lines — DuMate (Baidu companion) and Meoo (independen
   - 签到健壮化：复读窗口放宽到 5 拍 ×2s（发放常滞后于触发）、触发动作重试一拍；复读全失败 = 状态不明记 failed，绝不把「不确定」伪装成 already 闭环。
   - 自动续期（test.5 实测「凭据已失效 invalid_token」反馈）：额度 / 签到路径接上 OAuth 刷新——账面读 401（invalid_token）自动 refresh 一次重试，新凭据经 ctx.onRefresh 回写账号库（「凭据有效 · 自动续期」徽章的兑现处）；签到基线 401 同样先刷新重读再裁决；无 onRefresh 持久化钩子的路径不刷新（防 refresh_token 轮换丢失）；providers meoo 条目补传 ctx。顺带补 PR #66 漏登记的可同步列表报错四语词条。
   - 渠道推送口径收口 + 账号管理弹窗渠道列表卡片化：Meoo 补 pushable:false（meoo-free 推送已移除，主勾是死的）并新增 WPS 灵犀行（pushable:false）——10R #127 起原生 lingxi 渠道（webCookie executor 出卡）+ PR #66 连接同步，CD 的 lingxi-<hash> 灵点卡停推（quotaPushDisabledProviders 恒排除，后台推送 / 免费额度页 webSessionOnly / 单卡刷新 410 三条路径都认）；渠道列表重构为卡片网格（产品图标 + 「额度卡」「连接」双开关 + 「10R 自身出卡」角标），提示语换新口径四语登记；
+- **meoo 回退网页会话线（test.13 实测续期不可行的架构决定，issue #65 随之关闭）**：独立产品线撤除——OAuth PKCE 登录、控制面 Key 粘贴、CLI 控制面 API 客户端（meooAuth.js 整体删除 / meooClient 控制面实现 / authDevice FLOWS / 添加账号双通道）整体摘除；meoo 回归 cookieSites 网页会话条目（网页版捕获 / user_id 归户 / entitlement 探测）+ FREE_CHECKIN_SITES 签到线 + 秒悟积分独立单位；10R 同步此前已摘除（rt 轮换竞争），10R 侧用控制面 Key 自行建连；存量 OAuth 账号凭据已失效，请在网页会话页重新捕获。
+- **开发基建：面板启动冒烟桩 scripts/panel-boot-smoke.cjs（零依赖 vm 执行桩）**——在无浏览器的沙箱里执行 panel.html 内联脚本：收集 HTML 真实 id 集合（对未知 id 的 $() 查询返回 null，空引用类 bug 启动即抛）、fetch 按 URL mock、启动链全跑通后断言渲染产物（网页会话行的到期口径在内）。本轮已据此抓到渲染层遗漏。test/panel-smoke.test.js 子进程封装入 CI；
+- **网页会话行「最早到期」口径补全（WPS 灵犀 / LongCat，与 Meoo 同款）**：灵犀的 lingxiPacks 存储自 #53 起接线断裂——lxSnapshot 声明后从未赋值（恒 null），资源包/到期日从未落库，灵犀行的资源包与到期明细从未显示过；现捕获/重探补上 lxStatus.packs 落库（余额接口本就返回逐包 expireAt）。LongCat 资源包行补「至 <最早到期>」日期（数据本就带 expireAt，只是没渲染）；顺带修掉 LongCat 重探分支里残留的未声明 lxSnapshot 引用——手动「刷新积分」（live=1）必 ReferenceError 502 的隐藏雷；
+- **DuMate 扫码登录领取修复（社区 PR #67，by lu8010252）**：扫码链路走完 console.bce.baidu.com/dumate/channel 后会话里只有 BDUSS / bce-sessionid，控制台首页不下发 bce-user-info，而领取接口需要 csrftoken（值 = bce-user-info 原文）——每日领取恒报「Cookie 缺少 bce-user-info」。新增 healDumateCookies()：缺 bce-user-info 时调 /api/dumate/app/token/get，从 Set-Cookie 的 bce-login-accountid 取账户 ID 补齐（一并合并 bce-login-display-name / bce-device-token）；三处接线——扫码登录落库前补齐（入库账号凭据完整）、verify/领取前兜底一次（本机导入 / 网页捕获的存量坏罐同样受益）、签到日志对未返回积分数量的情况不再打印 +undefined；heal 出的完整 Cookie 罐经 refreshContext.persistCookieJar 回写账号库（refreshContext 新持久化钩子），不再每次领取现补。
+  - 渠道能力表核实修正（test.7 实测纠偏）：额度卡推送实际覆盖 = tokenharbor / minimax(-global) / 小米 / River / 魔搭 / LongCat / 灵犀——WorkBuddy / Loomy / Qoder / DuMate / Meoo 从来没有 CD 推送分支，主勾是死的。现 WorkBuddy 双线与讯飞 Loomy 改 pushable:false（10R 的 codebuddy-cn / codebuddy-intl / loomy 连接自身出卡）；Token Harbor 改 syncable:false（sk- key 来源，无连接概念）——「连接」开关只在真正可同步的渠道出现，「仅额度卡」「10R 自身出卡」角标如实标注渠道形态；
+- **meoo 停止同步 10R（test.12 实测「凭证无法保存」根因）**：CD 与 10R 共享同一 refresh token，任一侧轮换（单次使用）即作废另一侧副本——同步过的账号 CD 端恒 invalid_token。meoo 行从渠道表与同步映射整体摘除；10R 的 meoo 连接由 10R 侧自行管理（扫码 / 控制面 Key），CD 侧重新 OAuth 登录一次即恢复自动续期；
+- **用量同步「Masked usage apiKey requires apiKeyHash」修复（test.5 实测：1 个来源整批 400）**：本机 10Router 实例的 usageHistory 行自 10R issue #9 起就是「掩码 apiKey + apiKeyHash」形态，而 10r 来源的 SELECT 漏了 apiKeyHash 列——推给聚合端的行全是掩码 key 无 hash，10R 的 apiKeyIdentity 恒拒。现 SELECT 补列（旧库 PRAGMA 探测回退 NULL）、行转换透传 apiKeyHash、掩码无 hash 的行跳过并计数说明（无法验身份的行不发，单行不良不再拖垮整批）；聚合端接收路由本就支持 hash，无需 10R 侧改动。
 - **灵犀账号接入「同步到 10Router」（PR #66，接收端配套 10R #127/#128/#129）**：`TENROUTER_PROVIDER_MAP` 补 `lingxi → lingxi`（CD 的 token 即完整 WPS Cookie 罐，api-key 形态直推 10R 内置 lingxi 渠道）；transfer 行带 `authType:'cookie'`（灵犀/DuMate 同款）——修复 Cookie 罐行此前落成 oauth 形态、10R 的 webCookie executor 读不到凭据的问题（DuMate 同步链路同批修好）；可同步列表报错文案补 DuMate/灵犀；smoke 断言新增。
+- **OAuth 回环回调页重绘（test.12 实测「太 AI」反馈）**：Meoo（成功/警告两态）与 Trae（成功页）的回环回调页图标从系统 emoji（✅/⚠️）换为内联 SVG 圆徽（绿底白勾 / 琥珀底白感叹号），整页加白卡片排版（圆角细边框、系统字体、灰阶文字层级）——不再依赖各平台 emoji 字体渲染；文案与响应纪律（状态码 / no-store）不动。
 - **Loomy 邀请码**：推荐码弹窗 placeholder 同步当前随机候选码；邀请码池新增 4HT9MF6（随机均摊两个共享码）。
 - **Trae 修复**：
   - **本机凭据探测补齐 Linux/macOS（PR #62，Ubuntu 26.04 + Trae CN 2.3.92182 实测）**：detectTrae 的 clientInstalled/clientPath/running 三字段此前硬编码 win32-only——Linux 下 storage.json 能解密却被判「客户端未安装」，面板不给本机导入入口。现 clientPathOf 补 darwin（/Applications/*.app）与 linux（PATH 常见目录 kebab-case bin + .desktop Name 匹配解析 Exec 兜底）；running 走 unixTraePids（Linux 读 /proc/<pid>/exe，macOS pgrep -x）；terminateTrae unix SIGTERM→轮询→SIGKILL；win32 行为零改动；
   - **同机多账号签到 9074 收尾（issue #31）**：① 浏览器登录账号的 OAuth 设备号存 meta.traeDevice.deviceId 但签到只读 meta.deviceId——OAuth 账号永远走派生号，被服务端持续拒 9074；补 fallback 统一两条登录路径；② 同机多账号不再强制派生号（issue #28 旧口径退役）：同机导入的每个账号登录时都向服务端注册过该设备，真机号对所有账号有效——所有账号 attempt=0 走真机号，9074 再降级派生重试（兜底保留）；「设备今日已领」归 already（绿色徽标），不再红色失败。
 - **桌面壳退出链兜底（test.11 用户实测「无法关闭程序」）**：此前退出路径（quit → close 放行 → window-all-closed 空处理）依赖优雅销毁——Meoo 授权失败窗 / OAuth 回环 server 等悬着的 handle 会拖住 quit，程序关不掉。现 before-quit 异步强制 destroy 全部窗口（含 authWin）与托盘，1.2s 后仍未退出则 app.exit(0) 硬退——退出不再依赖任何 handle 自然清空。
-- **杂项**：桌面构建产物只留安装版（nsis），下线便携版 target（历史 Portable 产物全部清理）；新增 scripts/clean-dist.js 构建门禁——自动清理旧测试包（只保留最新 2 个测试版及所有正式版）；README 补 Trae 浏览器登录「同机授权」说明（回跳 127.0.0.1 本机回调是官方同款机制，NAS / 远程网页面板场景浏览器报无法访问属预期）与功能总览五家更正；测试 460/460 绿（新增 test/dumate.test.js 含加密往返 / active 槽 / 幂等 / 陌生账号拒绝 / 付费套餐徽章用例，test/meoo.test.js 重写 9 例含 blob Key 行形状断言）。
+- **杂项**：桌面构建产物只留安装版（nsis），下线便携版 target（历史 Portable 产物全部清理）；新增 scripts/clean-dist.js 构建门禁——自动清理旧测试包（只保留最新 2 个测试版及所有正式版）；README 补 Trae 浏览器登录「同机授权」说明（回跳 127.0.0.1 本机回调是官方同款机制，NAS / 远程网页面板场景浏览器报无法访问属预期）与功能总览五家更正；测试 466/466 绿（test/dumate.test.js 十例——加密往返 / active 槽 / 幂等 / 陌生账号拒绝 / 付费套餐徽章 + heal 回写用例；test/meoo.test.js 回归网页会话线 12 例；产品线描述四处补齐 DuMate 百度搭子（release-check [14/15] 警告清零））。
 
 ## [1.7.2] (2026-11-12)
 - **灵犀卡补「立即签到」按钮（issue #53 追加反馈）**：网页会话卡的 WPS 灵犀账号行此前只有「就地重探」，想手动签到没有入口（自动签到轮虽有，但签到时点不可控）。现账号行补 ▶ 按钮：走 `POST /api/accounts/:id/checkin` 代签每日任务，结果文案直接用 daemon 返回的 message（自带「灵点」单位）；已签自动跳过（先查任务状态，绝不盲打 claim）；签到成功后顺带就地重探一次，余额胶囊立即跟上 +100。豆包虽挂了 checkin 实现但定位是纯打开入口（CD 不代签），不在此列。

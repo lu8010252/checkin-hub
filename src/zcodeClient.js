@@ -100,14 +100,27 @@ function netPref() {
       autoClaimUntil: Number.isFinite(j.autoClaimUntil) ? j.autoClaimUntil : null,
       claimIntervalMin: Number.isFinite(j.claimIntervalMin) ? Number(j.claimIntervalMin) : null,
       claimWindowMin: Number.isFinite(j.claimWindowMin) ? Number(j.claimWindowMin) : null,
+      dailyPlanEnabled: j.dailyPlan?.enabled === true,
+      dailyPlanHour: Number.isFinite(j.dailyPlan?.hour) ? Math.round(j.dailyPlan.hour) : null,
+      dailyPlanMinute: Number.isFinite(j.dailyPlan?.minute) ? Math.round(j.dailyPlan.minute) : null,
+      dailyPlanLastDay: typeof j.dailyPlan?.lastRunDay === 'string' ? j.dailyPlan.lastRunDay : null,
     };
-  } catch { netPrefCache = { proxyFirst: false, proxyUrl: null, autoClaim: false, autoClaimUntil: null, claimIntervalMin: null, claimWindowMin: null }; }
+  } catch { netPrefCache = { proxyFirst: false, proxyUrl: null, autoClaim: false, autoClaimUntil: null, claimIntervalMin: null, claimWindowMin: null, dailyPlanEnabled: false, dailyPlanHour: null, dailyPlanMinute: null, dailyPlanLastDay: null }; }
   return netPrefCache;
 }
 function writeNetPref(p) {
   netPrefCache = p;
   fs.mkdirSync(codeHome(), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(NET_PREFS_FILE(), JSON.stringify({ proxyFirst: p.proxyFirst, proxyUrl: p.proxyUrl, autoClaim: p.autoClaim, autoClaimUntil: p.autoClaimUntil || null, claimIntervalMin: p.claimIntervalMin ?? null, claimWindowMin: p.claimWindowMin ?? null }, null, 2), { mode: 0o600 });
+  fs.writeFileSync(NET_PREFS_FILE(), JSON.stringify({
+    proxyFirst: p.proxyFirst, proxyUrl: p.proxyUrl, autoClaim: p.autoClaim, autoClaimUntil: p.autoClaimUntil || null,
+    claimIntervalMin: p.claimIntervalMin ?? null, claimWindowMin: p.claimWindowMin ?? null,
+    dailyPlan: {
+      enabled: p.dailyPlanEnabled === true,
+      hour: p.dailyPlanHour ?? 8,
+      minute: p.dailyPlanMinute ?? 0,
+      lastRunDay: p.dailyPlanLastDay || null,
+    },
+  }, null, 2), { mode: 0o600 });
 }
 export function proxyFirst() { return netPref().proxyFirst; }
 export function proxyUrl() { return netPref().proxyUrl; }
@@ -157,6 +170,96 @@ export function setClaimWindowMin(v) {
   const n = Math.round(Number(v));
   if (!Number.isFinite(n) || n < 0 || n > 1440 || (n > 0 && n < 5)) throw new Error('运行时长需为 0（一直运行）或 5–1440 分钟');
   writeNetPref({ ...netPref(), claimWindowMin: n });
+}
+
+// ── 每日定时计划：每天 HH:MM 到点自动开启一轮「自动领取计划」窗口（复用轮询周期/运行时长）──
+// 动机：活动包由服务端在每日 0 点左右刷新放出，用户想让机器在每天早上 8 点自动开始轮询，
+// 而不是每天手动点一次「保存并启用」。计划本身落 zcode-net.json（0600），重启后仍生效。
+// 防重跑：lastRunDay 记业务日（本地日历日），一天只触发一次；手动停用不受影响——
+// 计划到点会重新拉起窗口，用户手动关掉的是「这一轮」，第二天计划照常。
+// 按周几排（2026-11-22 用户口径）：周末集成在 WEEKEND BUILD 活动里不用排，工作日每天
+// 一刻——周一~周四 20:00、周五 22:00。dailyPlanWeek[0..6] = 周一..周日，null = 该日不排；
+// 老配置（只有 dailyPlanHour/Minute）迁移为七天同刻，行为不变。
+
+/** 'H:MM'/'HH:MM' → 当日分钟数；空/非法 → null */
+export function weekSlotMinutes(t) {
+  if (t === null || t === undefined || t === '') return null;
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(t).trim());
+  if (!m) return null;
+  const h = Number(m[1]), min = Number(m[2]);
+  if (h > 23 || min > 59) return null;
+  return h * 60 + min;
+}
+
+const fmtSlot = (min) => `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`;
+
+/** 周计划下一次触发时刻（纯函数，测试可直接驱动）：从 startMs 起往后扫 8 天，
+ *  week[0..6] = 周一..周日 的 'HH:MM'（null = 该日不排）。只返回严格未来的槽位
+ *  （今天已过点的不算——补跑由时钟的 1h 钳制唤醒 + due 判定兜住，见 checkin.js）。
+ *  七天全没排 → null。 */
+export function nextWeeklyPlanRunAt(startMs, week) {
+  const d = new Date(startMs);
+  for (let k = 0; k < 8; k++) {
+    const day = new Date(d.getFullYear(), d.getMonth(), d.getDate() + k);
+    const min = weekSlotMinutes(week?.[(day.getDay() + 6) % 7]);   // JS getDay 周日=0，week 按周一=0
+    if (min === null) continue;
+    const at = day.getTime() + min * 60_000;
+    if (at >= startMs) return at;
+  }
+  return null;
+}
+
+/** 每日计划配置。hour/minute 是 legacy 字段（0–23 / 0–59，默认 8:00）——仅作老版本
+ *  回读兼容与「未设 week 时」的七天同刻迁移源；enabled 默认关 */
+export function dailyClaimPlan() {
+  const p = netPref();
+  const hour = Number.isFinite(p.dailyPlanHour) && p.dailyPlanHour >= 0 && p.dailyPlanHour <= 23 ? p.dailyPlanHour : 8;
+  const minute = Number.isFinite(p.dailyPlanMinute) && p.dailyPlanMinute >= 0 && p.dailyPlanMinute <= 59 ? p.dailyPlanMinute : 0;
+  const legacy = fmtSlot(hour * 60 + minute);
+  const week = Array.isArray(p.dailyPlanWeek) && p.dailyPlanWeek.length === 7
+    ? p.dailyPlanWeek.map((t) => {
+        const min = weekSlotMinutes(t);
+        return min === null ? null : fmtSlot(min);
+      })
+    : Array(7).fill(legacy);
+  return { enabled: p.dailyPlanEnabled === true, hour, minute, week, lastRunDay: p.dailyPlanLastDay };
+}
+export function setDailyClaimPlan({ enabled, hour, minute, week } = {}) {
+  const cur = dailyClaimPlan();
+  let h = cur.hour;
+  let m = cur.minute;
+  if (hour !== undefined) {
+    const n = Math.round(Number(hour));
+    if (!Number.isFinite(n) || n < 0 || n > 23) throw new Error('计划时间的小时需在 0–23 之间');
+    h = n;
+  }
+  if (minute !== undefined) {
+    const n = Math.round(Number(minute));
+    if (!Number.isFinite(n) || n < 0 || n > 59) throw new Error('计划时间的分钟需在 0–59 之间');
+    m = n;
+  }
+  let weekOut;
+  if (week !== undefined) {
+    if (!Array.isArray(week) || week.length !== 7) throw new Error('周计划需为 7 项（周一..周日），每项 null 或 HH:MM');
+    weekOut = week.map((t) => {
+      if (t === null || t === '') return null;
+      const min = weekSlotMinutes(t);
+      if (min === null) throw new Error('周计划时间格式需为 HH:MM（00:00–23:59）');
+      return fmtSlot(min);
+    });
+  }
+  writeNetPref({
+    ...netPref(),
+    dailyPlanEnabled: enabled !== undefined ? enabled === true : cur.enabled,
+    dailyPlanHour: h,
+    dailyPlanMinute: m,
+    ...(weekOut ? { dailyPlanWeek: weekOut } : {}),
+    dailyPlanLastDay: cur.lastRunDay,
+  });
+}
+/** 记录「业务日 <day> 已按计划跑过」（防同日重触发；重启后状态仍在文件里） */
+export function markDailyClaimRan(day) {
+  writeNetPref({ ...netPref(), dailyPlanLastDay: String(day || '') });
 }
 export function setProxyFirst(v) { writeNetPref({ ...netPref(), proxyFirst: v === true }); }
 export function setProxyUrl(u) {
@@ -702,7 +805,18 @@ export function normalizeBalance(balanceResp) {
   const d = balanceResp?.data || {};
   const epochMs = (v) => iso(Number(v) * (Number(v) < 1e12 ? 1000 : 1));
   const plans = Array.isArray(d.plans) ? d.plans.filter((p) => String(p.status || '').toLowerCase() === 'active') : [];
-  const balanceParts = (Array.isArray(d.balances) ? d.balances : []).map((b) => {
+  // 过期包过滤（2026-11-19 用户实测：已过期的资源包还挂在卡上，有时还配着「已领取」徽章）：
+  // 服务端的 balances 不清理过期行（expire_at 已过仍返 remaining=3亿），直接全量映射会让
+  // 面板展示已失效的额度。expire_at 已过的行丢弃——one_time 包过期即无意义；周期包
+  // （recurring）的 expire_at 是下一轮重置点，不算过期（period_end 语义），不过滤。
+  // 注意 epochMs 返回 ISO 字符串（经 iso() 包装），比较前转数字
+  const expired = (ms) => { if (!ms) return false; const t = new Date(ms).getTime(); return Number.isFinite(t) && t <= Date.now(); };
+  const balanceParts = (Array.isArray(d.balances) ? d.balances : [])
+    .filter((b) => {
+      const exp = epochMs(b.expire_at || 0);
+      return !(expired(exp) && String(b.period || 'one_time').toLowerCase() === 'one_time');
+    })
+    .map((b) => {
     const total = Number(b.total_units);
     const used = Number(b.used_units);
     const remaining = Number(b.remaining_units ?? b.available_units);
@@ -722,6 +836,11 @@ export function normalizeBalance(balanceResp) {
   const entitlementParts = plans.flatMap((p) =>
     (Array.isArray(p.entitlements) ? p.entitlements : [])
       .filter((e) => e.unit_type === 'token' && Number(e.grant_units) > 0)
+      // 同款过期过滤：one_time 包的 plan.ends_at 已过 = 该活动额度已失效，不再派生展示
+      .filter((e) => {
+        const endsAt = epochMs(p.ends_at);
+        return !(expired(endsAt) && String(e.period || 'one_time').toLowerCase() === 'one_time');
+      })
       .map((e) => {
         const grant = Number(e.grant_units);
         const startsAt = epochMs(e.effective_at || p.starts_at);

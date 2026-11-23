@@ -163,21 +163,9 @@ export async function qrQuickLogin(pp) {
       const onConsole = /^https:\/\/console\.bce\.baidu\.com\//.test(url);
       const hasSess = jar.has('bce-sessionid');
       if (onConsole && r.status === 200 && hasSess) {
-        // 控制台首页才下发 bce-user-info（领取接口要靠它解 csrftoken），
-        // /dumate/channel 这一步不一定带，缺了补几次首页请求
-        if (!jar.has('bce-user-info')) {
-          for (const u of [
-            'https://console.bce.baidu.com/',
-            'https://console.bce.baidu.com/?from=oa_dumate',
-            'https://console.bce.baidu.com/dumate/channel',
-          ]) {
-            try { await fetchGet(u, jar, 20_000); } catch { /* 单个失败不影响后续 */ }
-            if (jar.has('bce-user-info')) break;
-          }
-        }
+        // 控制台首页不一定下发 bce-user-info，缺了就用 dumate 应用 token 接口补齐账户 ID
         let cookies = jar.all();
         if (!jar.has('bce-user-info')) {
-          // 控制台首页没下发时，用 dumate 应用 token 接口取账户 ID 补 bce-user-info
           const healed = await healDumateCookies(cookies).catch(() => null);
           if (healed) cookies = healed;
         }

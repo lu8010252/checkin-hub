@@ -109,6 +109,45 @@ export function buildMiniMaxAccountSource(account) {
   return `minimax-free-${clean || 'acc'}`.slice(0, 32);
 }
 
+/** 生成单个 QwenWork（千问办公）账号的外配额卡 source id（双线前缀区分：qwenwork- / qwenwork-cn-） */
+export function buildQwenworkAccountSource(account) {
+  const rawId = account.uid || account.id || 'default';
+  const clean = String(rawId).toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 18);
+  return `${account.provider === 'qwenwork-cn' ? 'qwenwork-cn' : 'qwenwork'}-${clean || 'acc'}`.slice(0, 32);
+}
+
+/**
+ * 组装单个 QwenWork 账号的单卡载荷（crowllm 钱包同款储值余额卡）：
+ * 单行「积分余额」（isCreditBalance 单值卡），plan 带套餐名（个人基础版 / Free）。
+ * quotaData = { remaining, plan } 或 { error }；都缺时出文字状态卡。
+ */
+export function buildQwenworkAccountPayload(account, quotaData) {
+  const source = buildQwenworkAccountSource(account);
+  const label = String(account?.name || account?.uid || 'QwenWork').slice(0, 100);
+  const payload = {
+    provider: account.provider === 'qwenwork-cn' ? 'qwenwork-cn' : 'qwenwork',
+    label,
+    ...(quotaData?.plan ? { plan: String(quotaData.plan).slice(0, 60) } : {}),
+  };
+  const remaining = Number(quotaData?.remaining);
+  if (Number.isFinite(remaining) && !quotaData?.error) {
+    payload.quotas = {
+      credits: {
+        name: '积分余额',
+        used: 0,
+        total: Math.max(remaining, 0) || 0.000001,
+        remainingPercentage: 100,
+        displayRemaining: true,
+        isCreditBalance: true,
+      },
+    };
+  } else {
+    payload.message = quotaData?.error || 'QwenWork 账号额度暂不可查（凭据失效需在 CreditDaddy 重新登录，或网关异常稍后自动重试）';
+  }
+  assertScalarOnly(payload, source);
+  return { source, payload };
+}
+
 /**
  * 组装单个 MiniMax 账号的单卡载荷（minimax-code 同款单值卡）：
  * 单账号独立一张卡，卡面副标题为账号名称（如「主」、「备」），
@@ -570,8 +609,133 @@ export async function runQuotaPush({ endpoint, key, accounts, fetchImpl, onlySou
     }
   }
 
-  // Meoo 不在此推送：10R 已原生支持 meoo 连接、额度由连接凭据自身出卡（自消费口径），
+  // CrowLLM 钱包余额卡：凭据是登录窗 CDP 嗅探的 15 分钟 JWT（meta.crowllmSession.jwt，
+  // token 字段同存一份）——chat key 读不到钱包（subscription 恒回假上限），服务端持有式
+  // 凭据全线不通（2026-11-21 实测）。JWT 过期 → live 401 → 快照兜底 + dead 标记，用户
+  // 重开一次登录窗（GitHub 会话静默）即恢复。lingxi 同款：live 优先、快照兜底、probeMark。
+  const cwAccounts = (accounts || []).filter((a) => (a.provider === 'crowllm' || a.meta?.cookieSiteId === 'crowllm') && (a.meta?.crowllmSession?.jwt || a.token));
+  if (cwAccounts.length) {
+    const { fetchCrowllmWallet, buildCrowllmQuotaPayload } = await import('./crowllmClient.js');
+    for (const a of cwAccounts) {
+      const { source } = buildCrowllmQuotaPayload(a);
+      if (only && !only.includes(source)) continue;
+      const skipDead = !only && deadSkip(a);
+      let liveData = null;
+      if (skipDead) {
+        liveData = { auth: false, code: 'dead-skip' };
+      } else {
+        try {
+          const jwt = a.meta?.crowllmSession?.jwt || a.token;
+          liveData = await fetchCrowllmWallet(jwt, { fetchImpl });
+          if (liveData.auth) {
+            if (Number.isFinite(liveData.balanceUsd)) {
+              persistLive(a, { quotaSnapshot: { used: 0, total: liveData.balanceUsd, isCreditBalance: true, giftUsd: liveData.giftUsd ?? null, at: new Date().toISOString() } });
+            }
+          } else {
+            liveData = { auth: false };
+          }
+          probeMark(a, liveData.auth, liveData.auth ? null : 'CrowLLM 会话已失效');
+        } catch (err) {
+          liveData = { auth: false };
+          probeMark(a, false, err.message);
+        }
+      }
+      const { payload } = buildCrowllmQuotaPayload(a, liveData);
+      try {
+        assertScalarOnly(payload, source);
+        const r = await pushOne({ endpoint, key, source, payload, fetchImpl, refreshUrl: await rurl(source) });
+        results.push({ source, status: 'ok', entries: r.entries });
+        logger.info('10R', '额度卡已推送：{source}（{n} 行）', { source, n: r.entries ?? (Object.keys(payload.quotas || {}).length || 0) });
+      } catch (e) {
+        results.push({ source, status: 'failed', error: e.message });
+        logger.warn('10R', '额度卡推送失败 {source}:{err}', { source, err: e.message });
+      }
+    }
+  }
+
+  // QwenWork（千问办公双线）积分余额卡：单账号单卡（crowllm 钱包同款储值口径）。
+  // account-context 一次取全（plan 名随卡）；CD 是 qwenwork 配额的唯一出口——10R 对
+  // qwenwork 连接没有原生出卡（provider registry 无 quotaOverview 分支），无双计。
+  const qwAccounts = (accounts || []).filter((a) => (a.provider === 'qwenwork' || a.provider === 'qwenwork-cn') && a.token);
+  if (qwAccounts.length) {
+    const { fetchQuotaUsage } = await import('./qwenworkClient.js');
+    for (const a of qwAccounts) {
+      const { source } = buildQwenworkAccountPayload(a, null);
+      if (only && !only.includes(source)) continue;
+      const skipDead = !only && deadSkip(a);
+      let live = null;           // { remaining, plan }
+      let liveError = null;
+      if (!skipDead) {
+        try {
+          const data = await fetchQuotaUsage(a);
+          live = { remaining: data?.quota?.remaining, plan: data?.plan?.name || null };
+          const rem = Number(live.remaining);
+          if (Number.isFinite(rem)) {
+            persistLive(a, { quotaSnapshot: { used: 0, total: rem, plan: live.plan, isCreditBalance: true, at: new Date().toISOString() } });
+          }
+          probeMark(a, true, null);
+        } catch (err) {
+          liveError = err.message;
+          probeMark(a, false, err.message);
+        }
+      }
+      // 网络抖动 / 5xx / dead 重试窗口不出「暂不可查」空卡——回退最近一次快照保数字
+      //（crowllm 钱包同款口径，本文件头部不变式）；凭据失效（401/403）才交文字状态卡引导重登
+      if (!live) {
+        const snap = a.meta?.quotaSnapshot;
+        const snapTotal = Number(snap?.total);
+        const authDead = /^鉴权失败/.test(liveError || '');
+        if (!authDead && Number.isFinite(snapTotal)) {
+          live = { remaining: snapTotal, plan: snap?.plan || null };
+          liveError = null;
+        }
+      }
+      const { payload } = buildQwenworkAccountPayload(a, live ?? (liveError ? { error: liveError } : null));
+      try {
+        const r = await pushOne({ endpoint, key, source, payload, fetchImpl, refreshUrl: await rurl(source) });
+        results.push({ source, status: 'ok', entries: r.entries });
+        logger.info('10R', '额度卡已推送：{source}（{n} 行）', { source, n: r.entries ?? (Object.keys(payload.quotas || {}).length || 0) });
+      } catch (e) {
+        results.push({ source, status: 'failed', error: e.message });
+        logger.warn('10R', '额度卡推送失败 {source}:{err}', { source, err: e.message });
+      }
+    }
+  }
+
+  // Meoo 快照保鲜（2026-11-19 用户实测「都是手动领取+手动刷新，没有定时刷新」）：
+  // meoo 不推卡（no10rSync，10R 侧自消费出卡），被推送循环排除后快照只在捕获时与手动
+  // ?live=1 两个时点更新——余额数字永远停在捕获那一刻，定时轮领到的积分不反映到显示上，
+  // 用户只能手动刷新。灵犀有推送循环顺手的 persistLive 保鲜，meoo 对等补一条：
+  // 只拉余额落快照 + 探活痕迹，不 build payload、不推卡（保持 no10rSync 口径不变）。
+  const meooAccounts = (accounts || []).filter((a) => a.provider === 'meoo' && (a.meta?.cookieSiteSession?.cookie || a.token));
+  for (const a of meooAccounts) {
+    const skipDead = !only && deadSkip(a);
+    if (skipDead) continue;   // dead 低频重试期间不空打（与灵犀同口径）
+    try {
+      const { fetchMeooEntitlement } = await import('./meooClient.js');
+      const cookie = a.meta?.cookieSiteSession?.cookie || a.token;
+      const ent = await fetchMeooEntitlement(cookie, { fetchImpl });
+      // auth:false = 会话失效（NEED_LOGIN）；auth:true = 会话有效（ok 可能 false = 探测失败）
+      if (!ent.auth) {
+        probeMark(a, false, 'Meoo 会话已失效（NEED_LOGIN）');
+        continue;
+      }
+      probeMark(a, ent.ok, ent.ok ? null : (ent.code || '探测失败'));
+      const bal = Number.isFinite(ent.balance) ? ent.balance : null;
+      if (ent.ok && bal !== null) {
+        persistLive(a, {
+          quotaSnapshot: { used: 0, total: bal, isCreditBalance: true, at: new Date().toISOString() },
+          ...(Array.isArray(ent.grants) ? { meooGrants: { grants: ent.grants, at: new Date().toISOString() } } : {}),
+        });
+        logger.debug('10R', 'Meoo 快照保鲜：{name} 积分 {balance}', { name: a.name || a.id, balance: bal });
+      }
+    } catch (err) {
+      probeMark(a, false, err.message);
+    }
+  }
+
+  // Meoo 不推卡：10R 已原生支持 meoo 连接、额度由连接凭据自身出卡（自消费口径），
   // CD 再推 meoo-free 会对同一账号出两张同数值卡——与 DuMate「仅连接」同口径。
-  // 面板侧 meoo live 数据走 providers 路径（fetchMeooQuota），不依赖本函数。
+  // 面板侧 meoo live 数据走 providers 路径（fetchMeooQuota），快照保鲜走上方循环。
   return { results };
 }

@@ -113,9 +113,10 @@ export function extractDumateUserId(cookies) {
 }
 
 /**
- * 补齐 bce-user-info：扫码登录、本机导入拿到的会话常常只有 BDUSS/bce-sessionid，
- * 而领取接口要求 csrftoken，其值就是 bce-user-info 的原文（等于 bce 账户 ID）。
- * 这里调 /api/dumate/app/token/get，从 Set-Cookie 的 bce-login-accountid 取账户 ID 补上。
+ * 补齐 bce-user-info：扫码登录、本机导入拿到的会话常常只有 BDUSS / bce-sessionid，
+ * 而领取接口需要 csrftoken，其值就是 bce-user-info 的原文（等于 bce 账户 ID）。
+ * 控制台首页不一定下发该 cookie，这里调 /api/dumate/app/token/get，
+ * 从 Set-Cookie 的 bce-login-accountid 取账户 ID 补上。
  * @returns {Promise<Array|null>} 补好后的 cookie 数组；无需补或失败返回 null
  */
 export async function healDumateCookies(cookies, fetchImpl) {
@@ -124,6 +125,7 @@ export async function healDumateCookies(cookies, fetchImpl) {
   const doIt = fetchImpl || ((u, init) => fetchJsonRace(u, { ...init, timeoutMs: FETCH_TIMEOUT_MS }));
   try {
     const res = await doIt(`${DUMATE_CONSOLE_ORIGIN}/api/dumate/app/token/get`, {
+      method: 'GET',
       headers: {
         Cookie: buildDumateCookieHeader(list),
         Accept: 'application/json',
@@ -243,18 +245,22 @@ export async function verifyDumateSession(credentialInput, { fetchImpl } = {}) {
  * 每日领取登录积分：
  * @returns {Promise<{ status: 'checked-in'|'already'|'failed', claimedAmount?: number, message?: string, error?: string, authExpired?: boolean }>}
  */
-export async function checkinDumate(account, { fetchImpl } = {}) {
+export async function checkinDumate(account, { fetchImpl, persistCookieJar } = {}) {
   const cookie = account?.meta?.cookieSiteSession?.cookie || account?.token || '';
   let cookies = parseDumateCookies(cookie);
   let csrftoken = extractDumateCsrfToken(cookies);
 
-  // 扫码/本机导入拿到的会话经常缺 bce-user-info（控制台首页不一定下发），
-  // 用 dumate 应用 token 接口取账户 ID 补齐：bce-user-info 的值就是 accountid
+  // 会话里缺 bce-user-info 时先补齐（扫码登录、本机导入常见）
   if (!csrftoken) {
     const healed = await healDumateCookies(cookies, fetchImpl).catch(() => null);
     if (healed) {
       cookies = healed;
       csrftoken = extractDumateCsrfToken(cookies);
+      // heal 出的完整罐回写账号库（persistCookieJar 由 refreshContext 提供）——
+      // 不落库的话每次领取都得现补一轮 token/get
+      if (typeof persistCookieJar === 'function') {
+        try { await persistCookieJar(buildDumateCookieHeader(cookies)); } catch { /* 回写失败不阻断领取 */ }
+      }
     }
   }
 

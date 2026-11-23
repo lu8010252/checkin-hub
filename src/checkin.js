@@ -6,7 +6,8 @@
 import { loadAccounts, loadSettings, loadState, withAccounts, withState } from './store.js';
 import { productImpl } from './providers.js';
 import { productOf, PROVIDER_LABEL } from './constants.js';
-import { startUsageSyncScheduler } from './tenrouter.js';
+import { loadConfig as loadTenrouterConfig, startUsageSyncScheduler } from './tenrouter.js';
+import { startCroliResyncWatch } from './tenrouterAccounts.js';
 import { refreshContext } from './accounts.js';
 import { zcodeAutoClaim } from './zcodeAutoClaim.js';
 import { traePrimaryIds } from './traeClient.js';
@@ -14,6 +15,7 @@ import { clearQuotaMark } from './zcodeGateway.js';
 import {
   autoClaimEnabled, autoClaimUntil, enableAutoClaimFor, setAutoClaimEnabled,
   claimIntervalMin, claimWindowMin,
+  dailyClaimPlan, markDailyClaimRan, weekSlotMinutes, nextWeeklyPlanRunAt,
   warmZcodeAppVersion,
 } from './zcodeClient.js';
 import { warmWorkbuddyClientPath } from './workbuddyLocal.js';
@@ -36,7 +38,7 @@ const ZCODE_FIRST_DELAY_MS = 2 * 60 * 1000;
 // 签到日 = 对应时点起的日历日：dayKey(now, provider) = (now + (8 - 刷新小时)h) 的 UTC 日期
 const DAY_REFRESH_HOUR_UTC8 = { qoder: 10, 'qoder-cn': 10 };
 // 领取日志的积分单位：默认 Credits（Qoder/WorkBuddy 系），网页会话线各自带单位
-const CHECKIN_UNIT = { lingxi: '灵点', doubao: '额度', meoo: '积分', dumate: '积分' };
+const CHECKIN_UNIT = { lingxi: '灵点', doubao: '额度', meoo: '秒悟积分', dumate: '积分', croli: '积分' };
 
 let timerHandle = null;
 let zcodeTimerHandle = null;
@@ -67,8 +69,96 @@ export async function getSchedulerInfo() {
       nextTickAt: enabled ? zcodeNextTickAt : null,
       lastTick: zcodeLastTick,
       ticking: zcodeTicking,
+      dailyPlan: zcodeDailyPlanInfo(),
     },
   };
+}
+
+// ── ZCode 每日定时计划：按周几排 HH:MM，到点自动开启一轮「自动领取计划」窗口──
+// 与手动「保存并启用」同一条链路（enableZcodeAutoClaimWindow），只是到点自动按下那个按钮。
+// 时钟独立于自动领取开关：即使当前窗口正在运行（或已手动关闭），时钟照走，次日照常触发。
+// 周计划口径（2026-11-22 用户）：ZCode 周末集成在 WEEKEND BUILD 活动里不用排；工作日
+// 每天各一刻（周一~四 20:00、周五 22:00）。week[0..6] = 周一..周日，null = 该日不排。
+let dailyPlanTimerHandle = null;
+let dailyPlanNextAt = null;
+
+/** 本地日历日 key（防同日重触发；与签到业务日无关——计划锚的是用户挂机的本地时钟） */
+function localDayKey(nowMs = Date.now()) {
+  const d = new Date(nowMs);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** 距下一个排定槽位的毫秒数（只扫严格未来的槽位；七天全没排 → null） */
+function msUntilDailyPlanTime(nowMs = Date.now()) {
+  const at = nextWeeklyPlanRunAt(nowMs, dailyClaimPlan().week);
+  return at === null ? null : at - nowMs;
+}
+
+/** 计划下一次实际触发时刻（展示用）：今天有槽未到点 → 今天到点；
+ *  今天槽已过未跑 → 下一次唤醒（≤1h 内补跑）；今天已跑/今天没排 → 下一个排定日到点。
+ *  必须与 setTimeout 的 1h 钳制解耦——2026-11-17 实测：把「下次唤醒」当 nextRunAt
+ *  展示，用户设 20:00 面板却显示 13:03，误以为计划没保存、要「保存并启用」才行。 */
+function nextDailyPlanRunAt(nowMs = Date.now()) {
+  const plan = dailyClaimPlan();
+  const d = new Date(nowMs);
+  const todaySlot = weekSlotMinutes(plan.week[(d.getDay() + 6) % 7]);
+  if (plan.lastRunDay !== localDayKey(nowMs) && todaySlot !== null) {
+    const todayTarget = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() + todaySlot * 60_000;
+    if (todayTarget > nowMs) return todayTarget;
+    return nowMs + 60 * 60 * 1000;   // 已过点未跑：下一次（≤1h）唤醒补跑
+  }
+  const tomorrow = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+  return nextWeeklyPlanRunAt(tomorrow, plan.week);   // 今天已跑/没排：下一个排定日
+}
+
+export function zcodeDailyPlanInfo() {
+  const plan = dailyClaimPlan();
+  return { ...plan, nextRunAt: plan.enabled ? dailyPlanNextAt : null };
+}
+
+function clearDailyPlanTimers() {
+  if (dailyPlanTimerHandle) clearTimeout(dailyPlanTimerHandle);
+  dailyPlanTimerHandle = null;
+  dailyPlanNextAt = null;
+}
+
+/** 每日计划时钟：enabled 才排；到点时若本业务日还没跑过 → 拉起一轮窗口并记账。
+ *  时刻对不上（比如触发瞬间进程刚起）没关系——下一分钟重排永远兜得住；
+ *  槽位已过的补跑同理：1h 钳制唤醒后 due 判定（今天有槽且已过点）照样放行。 */
+function syncDailyPlanScheduler() {
+  clearDailyPlanTimers();
+  const plan = dailyClaimPlan();
+  if (!plan.enabled) return;
+  const ms = msUntilDailyPlanTime();
+  if (ms === null) { dailyPlanNextAt = null; return; }   // enabled 但七天全没排：无可触发
+  const delay = Math.min(Math.max(ms, 1000), 60 * 60 * 1000);
+  const nextAt = nextDailyPlanRunAt();
+  dailyPlanNextAt = nextAt === null ? null : new Date(nextAt).toISOString();
+  dailyPlanTimerHandle = setTimeout(() => {
+    dailyPlanTimerHandle = null;
+    dailyPlanNextAt = null;
+    try {
+      const plan = dailyClaimPlan();
+      const today = localDayKey();
+      const now = new Date();
+      const slotMin = weekSlotMinutes(plan.week[(now.getDay() + 6) % 7]);
+      const due = slotMin !== null && (now.getHours() * 60 + now.getMinutes()) >= slotMin;
+      if (due && plan.lastRunDay !== today) {
+        markDailyClaimRan(today);
+        enableZcodeAutoClaimWindow();
+        logger.info('ZCODE-CLAIM', '每日定时计划 {hh}:{mm} 触发——自动领取窗口已开启（周期 {iv} 分钟，{win}）', { hh: String(Math.floor(slotMin / 60)).padStart(2, '0'), mm: String(slotMin % 60).padStart(2, '0'), iv: claimIntervalMin(), win: claimWindowMin() > 0 ? '运行 ' + claimWindowMin() + ' 分钟' : '一直运行' });
+      }
+    } catch (err) {
+      logger.warn('ZCODE-CLAIM', '每日定时计划触发失败:{err}', { err: err?.message || err });
+    }
+    syncDailyPlanScheduler();
+  }, delay);
+  dailyPlanTimerHandle.unref?.();
+}
+
+/** 面板 / API 改了每日计划后重排（enableZcodeAutoClaimWindow 同款对外入口）。 */
+export function refreshZcodeDailyPlan() {
+  syncDailyPlanScheduler();
 }
 
 /** 签到业务日。Qoder 以 10:00 (UTC+8) 为界，其余产品以 00:00 (UTC+8) 为界；默认 Qoder 口径（/api/status 展示用）。 */
@@ -158,7 +248,7 @@ function syncZcodeScheduler(startFresh = false) {
   }
 }
 
-function runZcodeTick(accountIds, { force = false } = {}) {
+function runZcodeTick(accountIds, { force = false, manual = false } = {}) {
   const run = zcodeQueue.then(async () => {
     if (!force && !autoClaimEnabled()) return { results: [], summary: 'ZCode 自动领取已关闭' };
     zcodeTicking = true;
@@ -171,7 +261,7 @@ function runZcodeTick(accountIds, { force = false } = {}) {
         if (!force && !autoClaimEnabled()) break;
         const label = account.name || account.uid || account.id;
         try {
-          const outcome = await zcodeAutoClaim(account);
+          const outcome = await zcodeAutoClaim(account, { source: manual ? 'manual' : 'auto' });
           if (!outcome) continue;
           if (outcome.status === 'checked-in' || outcome.status === 'partial') {
             claimedIds.push(account.id);
@@ -206,8 +296,11 @@ function runZcodeTick(accountIds, { force = false } = {}) {
 }
 
 /** 手动触发一次 ZCode 资格轮询（面板单账号 / 全部领取走这里），与定时轮共用同一队列；手动轮不受开关限制。 */
+/** 手动轮（用户点卡片「立即领取」/「领取全部 ZCode」）：source='manual' 绕过暂休窗口——
+ *  1005 额满暂休与验证码退避只保护自动轮不空打，不该挡用户的手（手动被静默吞掉、
+ *  连结果都不给，比多打一次 claim 更伤信任；2026-11-17 用户实测反馈）。 */
 export function pollZcodeNow(accountIds) {
-  return runZcodeTick(accountIds && accountIds.length ? new Set(accountIds) : null, { force: true });
+  return runZcodeTick(accountIds && accountIds.length ? new Set(accountIds) : null, { force: true, manual: true });
 }
 
 async function getDoneMap(state) {
@@ -285,6 +378,16 @@ async function runTickInner(opts) {
       }
       results.push(outcome);
       if (outcome.uid && !account.uid) account.uid = outcome.uid;
+      // 领取后余额即时落库（2026-11-20 用户问「这种登录领取的实际完成了吗」）：
+      // meoo 等返回 balanceAfter 的产品，领取成功后快照若停在领取前的捕获时点，
+      // 「今日已领 +2000」与「积分余额 1,990」同框会让人怀疑没到账。随本轮保存一并落盘，
+      // 徽章与余额数字同帧可信。
+      if (Number.isFinite(outcome.balanceAfter) && account.meta && typeof account.meta === 'object') {
+        account.meta = {
+          ...(account.meta || {}),
+          quotaSnapshot: { used: 0, total: outcome.balanceAfter, isCreditBalance: true, at: new Date().toISOString() },
+        };
+      }
       account.lastResult = {
         status: outcome.status,
         message: outcome.error || outcome.message || null,
@@ -329,6 +432,11 @@ async function runTickInner(opts) {
         current.lastCheckin = updated.lastCheckin;
         if (updated.lastResult) current.lastResult = updated.lastResult;
         if (updated.uid && !current.uid) current.uid = updated.uid;
+        // 领取后余额快照随轮落盘（见上方 balanceAfter 落库注释）——只拷贝本轮拥有的
+        // 字段，不整份覆盖 meta（本轮开头读到的其余字段可能已被 withAccounts 改新）
+        if (updated.meta?.quotaSnapshot) {
+          current.meta = { ...(current.meta || {}), quotaSnapshot: updated.meta.quotaSnapshot };
+        }
       }
     });
     await withState((fresh) => {
@@ -385,6 +493,7 @@ async function scheduleTick() {
 export async function startScheduler() {
   if (timerHandle) return;
   startUsageSyncScheduler();
+  startCroliResyncWatch(loadTenrouterConfig);
   startWebSessionWatch();
   warmZcodeAppVersion();
   // WorkBuddy 自定义安装路径发现（issue #46）：注册表 / 进程探测要起子进程，
@@ -400,6 +509,8 @@ export async function startScheduler() {
     logger.info('CHECKIN', '自动签到已关闭（面板设置可开启）');
   }
   syncZcodeScheduler();
+  // 每日定时计划时钟：enabled 时到点自动拉起一轮领取窗口（重启后从 zcode-net.json 恢复）
+  syncDailyPlanScheduler();
 }
 
 /** 面板修改全局自动签到开关 / 频率后重同步（daemon PUT /api/settings 调用）。 */
@@ -414,6 +525,7 @@ export function stopScheduler() {
   timerHandle = null;
   nextTickAt = null;
   clearZcodeTimers();
+  clearDailyPlanTimers();
 }
 
 

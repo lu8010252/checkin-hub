@@ -69,13 +69,18 @@ import { liveToAccount as traeLiveAccount, detectTrae, switchTo as traeSwitchTo,
 import { liveToAccount as minimaxLiveAccount, detectMiniMax, detectMiniMaxBuildLang, currentMiniMaxUid, currentMiniMaxToken, currentMiniMaxRecordKey } from './minimaxLocal.js';
 import { liveToAccount as loomyLiveAccount, hardSwitchLoomy, currentLoomyUid, detectLoomy } from './loomyLocal.js';
 import { liveToAccount as dumateLiveAccount, detectDumate, readDumateCredential, hardSwitchDumate } from './dumateLocal.js';
+import { liveToAccount as croliLiveAccount, detectCroli, readCroliCredential, hardSwitchCroli, croliSubOf as croliUidOf } from './croliLocal.js';
 import * as minimaxGateway from './minimaxGateway.js';
 import * as traeGateway from './traeGateway.js';
-import { fetchClaimPlans, claimPlan, fetchCaptchaConfig, proxyFirst, setProxyFirst, proxyUrl, setProxyUrl, autoClaimEnabled, autoClaimUntil, setAutoClaimEnabled, claimIntervalMin, setClaimIntervalMin, claimWindowMin, setClaimWindowMin } from './zcodeClient.js';
+import { fetchClaimPlans, claimPlan, fetchCaptchaConfig, proxyFirst, setProxyFirst, proxyUrl, setProxyUrl, autoClaimEnabled, autoClaimUntil, setAutoClaimEnabled, claimIntervalMin, setClaimIntervalMin, claimWindowMin, setClaimWindowMin, dailyClaimPlan, setDailyClaimPlan } from './zcodeClient.js';
 import { exportAccounts, buildExportPayload, parseImport, TransferError } from './transfer.js';
 import { syncAccountsTo10r } from './tenrouterAccounts.js';
-import { runCheckinTick, getSchedulerInfo, dayKey, enableZcodeAutoClaimWindow, refreshZcodeScheduler, pollZcodeNow, resyncAutoCheckinScheduler } from './checkin.js';
+import { runCheckinTick, getSchedulerInfo, dayKey, enableZcodeAutoClaimWindow, refreshZcodeScheduler, refreshZcodeDailyPlan, pollZcodeNow, resyncAutoCheckinScheduler, zcodeDailyPlanInfo } from './checkin.js';
+/** 每日定时计划的对外形状（GET/PUT /api/zcode/net 都回它；nextRunAt 由 checkin.js 时钟维护）。
+ *  直读时钟而非 /api/status 的缓存——PUT 保存后面板要立刻看到实排的下次触发时刻。 */
+const getSchedulerDailyPlan = () => zcodeDailyPlanInfo();
 import { detectQoderApps, readQoderAppAccounts, riskIdentityAvailable, riskIdentitySource, switchTo as qoderSwitchTo, qoderRunningCached, terminateQoder } from './qoderApp.js';
+import { detectQwenworkApps, readQwenworkAppAccounts, switchTo as qwenworkSwitchTo, qwenworkRunningCached, terminateQwenwork } from './qwenworkApp.js';
 import { umidInfo, installUmid } from './qoderUmid.js';
 import * as tenrouter from './tenrouter.js';
 import * as zcodeGateway from './zcodeGateway.js';
@@ -84,7 +89,7 @@ import { detectInstalls, scanLocalTokens, putCandidate, peekCandidate } from './
 import { PROVIDER_LABEL, APP_VERSION, PROVIDERS, PROJECT_URL } from './constants.js';
 import { getLocale, setLocale, normalizeLocale, loadDict, t as tr } from './i18n.js';
 
-const PRODUCT_IDS = ['qoder', 'workbuddy', 'zcode', 'mirasim', 'catpaw', 'trae', 'minimax', 'loomy', 'dumate'];
+const PRODUCT_IDS = ['qoder', 'qwenwork', 'workbuddy', 'zcode', 'mirasim', 'catpaw', 'trae', 'minimax', 'loomy', 'dumate', 'croli'];
 
 /** 面板访问密码：面板「设置」写入的 settings.json.panelKey 优先（可设 / 可关）；
  *  未设置（或被面板关闭）时回退环境变量 CREDITDADDY_PASSWORD（fnOS / 命令行部署注入），
@@ -215,6 +220,43 @@ function qoderCurrentIds(accounts, qoder) {
   return ids;
 }
 
+// 千问办公当前登录缓存：面板 30s 一轮 status，DPAPI 解密结果没必要每轮重算
+let qwCurCache = { at: 0, data: null };
+async function qwenworkCurrentInfo() {
+  if (qwCurCache.data && Date.now() - qwCurCache.at < 60_000) return qwCurCache.data;
+  const data = { apps: detectQwenworkApps(), tokens: {}, uids: {}, backfill: [], updates: [] };
+  try {
+    const r = await readQwenworkAppAccounts();
+    for (const c of r.accounts) {
+      // 当前登录以 token 为准（与 Qoder 同口径：客户端刷新后 token 变而 uid 不变）
+      data.tokens[c.provider] = c.token || null;
+      data.uids[c.provider] = c.user.id || null;
+      if (c.user.id) {
+        data.backfill.push({ provider: c.provider, uid: c.user.id, authJson: c.authJson, file: c.file });
+        // 千问办公 refresh_token 每小时轮换：客户端运行时把最新快照带回给 status 做
+        // 「同 uid 但 token 已变」的同步（qoder 无此问题，token 30 天不续期）
+        data.updates.push({ provider: c.provider, uid: c.user.id, authJson: c.authJson, file: c.file });
+      }
+    }
+  } catch { /* 解密失败只留检测信息 */ }
+  qwCurCache = { at: Date.now(), data };
+  return data;
+}
+
+/** 账号库里哪个账号是本机千问办公当前登录（token 精确对齐优先，uid 兜底，同 Qoder 口径） */
+function qwenworkCurrentIds(accounts, qw) {
+  const ids = {};
+  for (const provider of ['qwenwork', 'qwenwork-cn']) {
+    const token = qw.tokens?.[provider];
+    const uid = qw.uids?.[provider];
+    const sameProvider = accounts.filter((a) => a.provider === provider);
+    const byToken = token ? sameProvider.find((a) => a.token === token) : null;
+    const hit = byToken || (uid ? sameProvider.find((a) => a.uid && String(a.uid) === String(uid)) : null);
+    ids[provider] = hit?.id || null;
+  }
+  return ids;
+}
+
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
@@ -300,7 +342,6 @@ async function reprobeCookieAccount(site, a) {
           cookieSiteSession: { cookie, capturedAt: hit.meta?.cookieSiteSession?.capturedAt || now },
           longcatPacks: longcatSnapshot(packs.packs),
           ...(lcSession ? { longcatSession: lcSession } : {}),
-          ...(lxSnapshot ? { lingxiPacks: lxSnapshot } : {}),
           quotaSnapshot: { used: 0, total: lcTotal, isCreditBalance: true, at: now },
         };
         if (lcSession?.userId) hit.uid = String(lcSession.userId);
@@ -362,6 +403,36 @@ async function reprobeCookieAccount(site, a) {
       logger.info('COOKIE-SITE', '{name} 就地重探通过（{balance} USD）', { name: site.name, balance: bal.balance });
       return finish({ id: a.id, name: a.name, ok: true, identity: null, balance: bal.balance, quotaSnapshot: { used: 0, total: bal.balance, isCreditBalance: true, at: now } });
     }
+    if (site.id === 'meoo') {
+      // Meoo 秒悟：权益接口即探测（只读，不调 entitlement/init——发放动作只走签到线），
+      // 刷新积分余额快照；身份走 user/me 的 user_id（老行缺失时回填 + 名字升级）
+      const { fetchMeooEntitlement, fetchMeooIdentity, maskMeooUserId } = await import('./meooClient.js');
+      const ent = await fetchMeooEntitlement(cookie).catch((e) => ({ auth: true, ok: false, code: e?.message || 'network' }));
+      if (!ent.auth) return finish({ id: a.id, name: a.name, ok: false, error: 'Meoo 会话已失效（NEED_LOGIN），请重新登录捕获' });
+      if (!ent.ok) return finish({ id: a.id, name: a.name, ok: false, error: '探测失败，请稍后再试或重新登录捕获' });
+      const ident = await fetchMeooIdentity(cookie).catch(() => null);
+      const userId = ident?.ok ? ident.userId : null;
+      const masked = userId ? maskMeooUserId(userId) : null;
+      const bal = Number.isFinite(ent.balance) ? ent.balance : null;
+      await withAccounts((list) => {
+        const hit = list.find((x) => x.id === a.id);
+        if (!hit) return;
+        hit.meta = {
+          ...(hit.meta || {}),
+          cookieSiteSession: { cookie, capturedAt: hit.meta?.cookieSiteSession?.capturedAt || now },
+          ...(userId && !hit.meta?.identityHash ? { identityHash: identityHashOf(`uid:${userId}`) } : {}),
+          ...(ent.grants ? { meooGrants: { grants: ent.grants, at: now } } : {}),
+          ...(bal !== null ? { quotaSnapshot: { used: 0, total: bal, isCreditBalance: true, at: now } } : {}),
+        };
+        if (userId) {
+          hit.uid = String(userId);
+          if (canAutoRename(site, hit)) hit.name = `${site.accountName}(${masked})`;
+        }
+        hit.updatedAt = now;
+      });
+      logger.info('COOKIE-SITE', '{name} 就地重探通过（{identity}，积分 {balance}）', { name: site.name, identity: masked ? 'uid ' + masked : '无 uid', balance: bal ?? '—' });
+      return finish({ id: a.id, name: a.name, ok: true, identity: masked ? `uid:${masked}` : null, balance: bal, quotaSnapshot: bal !== null ? { used: 0, total: bal, isCreditBalance: true, at: now } : null });
+    }
     if (site.id === 'lingxi') {
       // 灵犀（issue #53）：任务列表 + 余额一次拿全，重探 = 刷新签到状态与灵点快照；
       // 顺带从会话罐解析 uid（多号归户身份，2026-11-09 起）——老行缺失时回填 + 名字升级
@@ -378,6 +449,7 @@ async function reprobeCookieAccount(site, a) {
           cookieSiteSession: { cookie, capturedAt: hit.meta?.cookieSiteSession?.capturedAt || now },
           ...(uid && !hit.meta?.identityHash ? { identityHash: identityHashOf(`uid:${uid}`) } : {}),
           ...(Number.isFinite(st.balance) ? { quotaSnapshot: { used: 0, total: st.balance, isCreditBalance: true, at: now } } : {}),
+          ...(Array.isArray(st.packs) && st.packs.length ? { lingxiPacks: { packs: st.packs, at: now } } : {}),
         };
         if (uid) {
           hit.uid = String(uid);
@@ -779,6 +851,8 @@ async function handleApi(req, res, url) {
       const site = getSite(account.meta.cookieSiteId);
       if (!site) return json(res, 404, { error: `站点 ${account.meta.cookieSiteId} 未配置` });
       if (site.disabled === true) return json(res, 410, { error: '该站点已停用（issue #35），不再探测上游' });
+    // noReprobe 站点（crowllm）：Node 探针进 CF 盾必假阴性——重探不落痕迹，续期走登录窗
+    if (site.noReprobe === true) return json(res, 409, { error: '该站点走登录窗静默续期（点「网页版」打开即自动完成），无需重探' });
       // 频率治理（面板 2 分钟自动轮询曾把五家上游全轰一遍）：默认读缓存快照零网络，
       // 仅 ?live=1（手动「刷新积分」按钮 / 单卡回调）才真探上游并回填快照。缓存保鲜交给
       // 后台推送循环（default 60 分钟）——它 live 拉到的余额本就该落库，顺手把这条链补上。
@@ -797,7 +871,7 @@ async function handleApi(req, res, url) {
       // 单位标注：各家余额单位互异（Token / USD / CNY / 魔粒 / 积分）且都不是「积分」
       // 口径——带 unit 返回，面板 creditSum 按 unit 有无决定是否计入「剩余积分」合计
       //（有单位 = 不同量纲，不相加）。HTML 探针站（tokenharbor）是百分比，同样排除。
-      const UNIT_BY_SITE = { 'xiaomi-mimo': 'CNY', 'river': 'USD', 'longcat': 'Token', 'modelscope': '魔粒', 'lingxi': '灵点', 'dumate': '积分' };
+      const UNIT_BY_SITE = { 'xiaomi-mimo': 'CNY', 'river': 'USD', 'longcat': 'Token', 'modelscope': '魔粒', 'lingxi': '灵点', 'meoo': '秒悟积分', 'dumate': '积分' };
       const unit = UNIT_BY_SITE[site.id] || (hasTotal ? '' : '%');
       return json(res, 200, { quota: {
         total: hasTotal ? total : 100,
@@ -813,7 +887,10 @@ async function handleApi(req, res, url) {
       const ctx = { log, ...refreshContext(account, log) };
       return json(res, 200, { quota: await productImpl(account.provider).quota(account, ctx) });
     } catch (e) {
-      return json(res, 502, { error: e.message });
+      // err.auth（croliClient 等抛的凭据失效标记）随 502 带出——面板 expiryCell 据此把
+      // 「凭据有效·自动续期」假绿灯改写成「续期失败·请重新授权」（refresh 轮换制下
+      // 客户端退出即作废快照 rt，光有 expiresAt 的预期值会误导）
+      return json(res, 502, { error: e.message, auth: e.auth === true });
     }
   }
 
@@ -981,6 +1058,32 @@ async function handleApi(req, res, url) {
     if (!r.ok) return json(res, r.auth === false ? 401 : 502, { error: r.error });
     return json(res, 200, { ok: true, code: r.code, type: r.type, activityId: r.activityId });
   }
+  // Croli 邀请码兑换：POST /v1/invite/redeem {inviteCode, source}（好友安装 Croli 并完成首个任务后双方得积分）
+  const croliInviteMatch = p.match(/^\/api\/accounts\/([\w-]+)\/croli\/invite$/);
+  if (croliInviteMatch && method === 'POST') {
+    const body = await readBody(req).catch(() => ({}));
+    const code = String(body?.code || '').trim();
+    if (!code) return json(res, 400, { error: '邀请码不能为空' });
+    const accounts = await loadAccounts();
+    const account = accounts.find((a) => a.id === croliInviteMatch[1] && a.provider === 'croli');
+    if (!account) return json(res, 404, { error: 'Croli 账号不存在' });
+    const { redeemCroliInviteCode } = await import('./croliClient.js');
+    const r = await redeemCroliInviteCode(account.token, code);
+    if (!r.ok) return json(res, r.authExpired ? 401 : 400, { error: r.error });
+    logger.info('DAEMON', 'Croli {name} 邀请码已兑换:{code}', { name: account.name, code });
+    return json(res, 200, { ok: true, message: r.message, result: r.result });
+  }
+  // Croli 我的邀请码：POST /v1/invite/code {rotate:false}（只读不轮换）
+  const croliMyInviteMatch = p.match(/^\/api\/accounts\/([\w-]+)\/croli\/my-invite-code$/);
+  if (croliMyInviteMatch && method === 'GET') {
+    const accounts = await loadAccounts();
+    const account = accounts.find((a) => a.id === croliMyInviteMatch[1] && a.provider === 'croli');
+    if (!account) return json(res, 404, { error: 'Croli 账号不存在' });
+    const { fetchCroliMyInviteCode } = await import('./croliClient.js');
+    const r = await fetchCroliMyInviteCode(account.token);
+    if (!r.ok) return json(res, r.auth === false ? 401 : 502, { error: r.error });
+    return json(res, 200, { ok: true, code: r.code, inviterRewardCredits: r.inviterRewardCredits, inviteeRewardCredits: r.inviteeRewardCredits });
+  }
   // 网络出口偏好（全局——Qoder/ZCode/cookie 探测等全部出口都走它）：默认「直连优先、代理兜底」，
   // 可切「代理优先、直连兜底」；代理地址可面板配置（存 zcode-net.json，0600；键名 zcode 前缀是历史遗留）
   // 自动领取开启时附带 1 小时时限（autoClaimUntil），到期调度器自动关闭并停止轮询
@@ -1064,6 +1167,7 @@ async function handleApi(req, res, url) {
       proxyFirst: proxyFirst(), proxyUrlMasked: masked,
       autoClaim: ac, autoClaimUntil: ac ? autoClaimUntil() : null,
       claimIntervalMin: claimIntervalMin(), claimWindowMin: claimWindowMin(),
+      dailyPlan: getSchedulerDailyPlan(),
       hasEnvProxy: Boolean(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy),
     });
   }
@@ -1076,9 +1180,21 @@ async function handleApi(req, res, url) {
       if (body?.claimIntervalMin !== undefined) setClaimIntervalMin(body.claimIntervalMin);
       if (body?.claimWindowMin !== undefined) setClaimWindowMin(body.claimWindowMin);
       if (body?.claimIntervalMin !== undefined || body?.claimWindowMin !== undefined) refreshZcodeScheduler();
+      // 每日定时计划（enabled / hour / minute）：落 zcode-net.json，时钟独立重排
+      if (body?.dailyPlan !== undefined && typeof body.dailyPlan === 'object') {
+        setDailyClaimPlan(body.dailyPlan);
+        refreshZcodeDailyPlan();
+      }
       if (body?.autoClaim !== undefined) {
         if (body.autoClaim === true) enableZcodeAutoClaimWindow();       // 开 = 按「自动领取计划」启动（2 分钟后首轮）
-        else { setAutoClaimEnabled(false); refreshZcodeScheduler(); }    // 关 = 立即停表
+        else {
+          // 关 = 只停单次窗口，**每日定时计划保留**（2026-11-20 用户实测推翻 11-17 的
+          // 「防隔夜复活」联动：弹窗明确写着「单次窗口与每日定时互不影响」，停止把
+          // 定时也连坐关闭与文案自相矛盾——用户排好 20:00 的计划被一次手动停用抹掉）。
+          // 每日计划的启停只由「每日定时」开关自己控制，两者真正解耦。
+          setAutoClaimEnabled(false);
+          refreshZcodeScheduler();
+        }
       }
     } catch (e) { return json(res, 400, { error: e.message }); }
     const ac = autoClaimEnabled();
@@ -1086,6 +1202,7 @@ async function handleApi(req, res, url) {
     return json(res, 200, {
       proxyFirst: proxyFirst(), autoClaim: ac, autoClaimUntil: ac ? autoClaimUntil() : null,
       claimIntervalMin: claimIntervalMin(), claimWindowMin: claimWindowMin(),
+      dailyPlan: getSchedulerDailyPlan(),
     });
   }
 
@@ -1204,6 +1321,26 @@ async function handleApi(req, res, url) {
         return json(res, e.dumateNotInstalled ? 409 : 400, { error: e.message, code: e.dumateNotInstalled ? 'DUMATE_NOT_INSTALLED' : undefined });
       }
     }
+    if (target.provider === 'croli') {
+      try {
+        // 防丢号：切前把本机当前登录的最新凭据快照回写账号库（sidecar 会自动轮换
+        // refresh token，账号库里的旧快照可能已被作废），再覆盖
+        const live = await croliLiveAccount();
+        if (live && live.token && live.token !== target.token) {
+          await addAccount(live, { trusted: true }).catch((e) => logger.warn('DAEMON', '同步 Croli 当前登录失败:{err}', { err: e.message }));
+        }
+      } catch (e) {}
+      try {
+        // 硬切换：杀壳 + croli-server sidecar → 原子写 auth.json → 延时复核；面板收到 closedClient 后重开客户端。
+        // refresh 轮换制：写入的 rt 快照可能已被客户端刷过作废——失效时用户在客户端重登该账号再导入
+        const r = await hardSwitchCroli(target);
+        logger.info('DAEMON', r.alreadyActive ? 'Croli 当前已是 {name}' : r.verified ? 'Croli 已切换到 {name}(凭据已写入并重开客户端)' : 'Croli 已切换到 {name},但凭据复核未落定(疑似有进程回写)', { name: target.name || target.id });
+        return json(res, 200, { ok: true, ...r });
+      } catch (e) {
+        logger.warn('DAEMON', 'Croli 切换到 {name} 失败:{err}', { name: target.name || target.id, err: e.message });
+        return json(res, e.croliNotInstalled ? 409 : 400, { error: e.message, code: e.croliNotInstalled ? 'CROLI_NOT_INSTALLED' : undefined });
+      }
+    }
     if (target.provider === 'qoder' || target.provider === 'qoder-cn') {
       // 防丢号：先把本机当前登录的最新 auth 快照回写账号库（客户端会静默刷新 token，旧快照可能已失效），再覆盖
       try {
@@ -1242,6 +1379,46 @@ async function handleApi(req, res, url) {
       } catch (e) {
         // staleAuth：快照过期（Qoder token 30 天不可续期）——写进去只会让客户端被登出，明说原因
         return json(res, e.qoderRunning || e.staleAuth ? 409 : 400, { error: e.message, code: e.qoderRunning ? 'QODER_RUNNING' : e.staleAuth ? 'QODER_AUTH_STALE' : undefined });
+      }
+    }
+    if (target.provider === 'qwenwork' || target.provider === 'qwenwork-cn') {
+      // 防丢号：先把本机当前登录的最新 auth 快照回写账号库（RT 每小时轮换，旧快照很快失效），再覆盖
+      try {
+        const lr = await readQwenworkAppAccounts();
+        const live = lr.accounts.find((c) => c.provider === target.provider);
+        if (live && live.user.id && String(live.user.id) !== String(target.uid)) {
+          await addAccount({
+            provider: live.provider, token: live.token, name: live.user.name || live.user.email,
+            uid: live.user.id, email: live.user.email, refreshToken: live.refreshToken, expiresAt: live.expiresAt,
+            source: 'local-app', meta: { qwenworkAuth: live.authJson, qwenworkAuthFile: live.file },
+          }, { trusted: true }).catch((e) => logger.warn('DAEMON', '同步 QwenWork 当前登录失败:{err}', { err: e.message }));
+        }
+      } catch (e) { logger.warn('DAEMON', '读取 QwenWork 当前登录失败:{err}', { err: e.message }); }
+      try {
+        // 强制切换：先关掉运行中的客户端，否则它退出时会把内存里的旧登录覆盖回文件
+        let closedClient = false;
+        if (body?.force === true) {
+          const t = terminateQwenwork({ provider: target.provider });
+          closedClient = t.closed === true;
+          if (closedClient) logger.info('DAEMON', '已关闭 QwenWork 客户端(强制切换)', {});
+          else if (t.running) logger.warn('DAEMON', '未能完全结束 QwenWork 进程,继续强制切换', {});
+        }
+        const r = await qwenworkSwitchTo(target, { force: body?.force === true });
+        // status 里的「千问办公当前登录」缓存 1 分钟：不放掉的话切完后面板仍把旧账号当当前账号
+        qwCurCache = { at: 0, data: null };
+        if (r.file && r.file !== target.meta?.qwenworkAuthFile) {
+          // 快照路径已失效、实际写进了本机新的数据目录：账号上的路径一并改成生效的那个
+          await withAccounts((list) => {
+            const cur = list.find((a) => a.id === target.id);
+            if (cur) cur.meta = { ...(cur.meta || {}), qwenworkAuthFile: r.file };
+          }).catch((e) => logger.warn('DAEMON', '更新 QwenWork 快照路径失败:{err}', { err: e.message }));
+        }
+        logger.info('DAEMON', r.alreadyActive ? 'QwenWork 当前已是 {name}' : 'QwenWork 已切换到 {name}(重新打开客户端生效)', { name: target.name || target.id });
+        return json(res, 200, { ok: true, closedClient, ...r });
+      } catch (e) {
+        // staleAuth：access token 已过期——写进去客户端刷新必失败，明说原因。
+        // RT 过期只 warn 不拦（qwenworkApp.switchTo 的语义），照常 200。
+        return json(res, e.qwenworkRunning || e.staleAuth ? 409 : 400, { error: e.message, code: e.qwenworkRunning ? 'QWENWORK_RUNNING' : e.staleAuth ? 'QWENWORK_AUTH_STALE' : undefined });
       }
     }
     if (target.provider === 'trae') {
@@ -1390,6 +1567,21 @@ async function handleApi(req, res, url) {
     return json(res, 200, { ok: true, bound });
   }
 
+  // ── CrowLLM 自动续期（B 方案）：desktop 侧定时器每 14 分钟查活跃槽位清单，
+  // 对每槽的 persist 分区开隐藏窗静默重登（GitHub 会话 → SPA 静默 OAuth → CDP
+  // 摘新 JWT）→ POST capture 走既有流程。无 crowllm 账号时返回空清单，定时器跳过。
+  if (p === '/api/cookie-sites/crowllm/slots' && method === 'GET') {
+    try {
+      const accounts = await loadAccounts();
+      const slots = [...new Set(accounts
+        .filter((a) => a.provider === 'crowllm' && (a.meta?.crowllmSession?.jwt || a.token))
+        .map((a) => (Number(a.meta?.cookieSlot) > 1 ? Math.trunc(Number(a.meta.cookieSlot)) : 1)))];
+      return json(res, 200, { slots });
+    } catch (e) {
+      return json(res, 500, { error: e.message });
+    }
+  }
+
   // ── 通用 cookie 站点捕获(issue #23):登录窗口收割 → 探测 → 入账号库(provider=site.provider)
   if (p === '/api/cookie-sites' && method === 'GET') {
     const accounts = await loadAccounts();
@@ -1409,11 +1601,13 @@ async function handleApi(req, res, url) {
             lingxiPacks: a.meta?.lingxiPacks || null,   // 智点资源包快照（issue #53）
             meooGrants: a.meta?.meooGrants || null,     // Meoo 积分逐笔发放快照（带到期日）
             lastProbe: a.meta?.lastProbe || null,   // 呼吸灯数据源：ok / warn / dead + 失败原因
+            cookieSlot: Number(a.meta?.cookieSlot) > 1 ? Math.trunc(Number(a.meta?.cookieSlot)) : 1,   // 会话槽号（槽 1 = 既有分区，老行缺省）
           }));
         const latest = rows.reduce((t, r) => (r.capturedAt && (!t || r.capturedAt > t) ? r.capturedAt : t), null);
         return {
           id: site.id, name: site.name, label: site.label, loginUrl: site.loginUrl, hint: site.hint,
           ...(site.no10rSync === true ? { no10rSync: true } : {}),
+          ...(site.noReprobe === true ? { noReprobe: true } : {}),   // 面板重探按钮 → 登录窗静默续期
           ...(site.hideFromWebPage === true ? { hideFromWebPage: true } : {}),
           accountId: rows[0]?.id || null, capturedAt: latest, accounts: rows,
         };
@@ -1426,6 +1620,11 @@ async function handleApi(req, res, url) {
     const site = getSite(siteId);
     if (!site) return json(res, 404, { error: `站点 ${siteId} 未配置` });
     const body = await readBody(req).catch(() => ({}));
+    // 会话槽（Chrome 多 profile 等价物）：槽 1 = 既有分区 cookie-site-<id>（存量登录态零迁移），
+    // 槽 N≥2 = cookie-site-<id>-sN。捕获窗登录在哪个槽，收割上报就带哪个 slot——落账号
+    // meta.cookieSlot，行上显示「会话 N」徽章；不同槽各自是独立的持久登录分区（多池并存）。
+    const cookieSlot = Number(body?.slot) === Number(body?.slot) && Number(body?.slot) >= 1 && Number(body?.slot) <= 6
+      ? Math.trunc(Number(body?.slot)) : 1;
     const cookie = String(body?.cookie || '').trim();
     // localStorage 凭据线（river = WorkOS SPA 会话）：cookie 无关，探测走站点自有 API
     const storage = (body?.storage && typeof body.storage === 'object' && !Array.isArray(body.storage)) ? body.storage : {};
@@ -1489,6 +1688,8 @@ async function handleApi(req, res, url) {
     // 实测（2026-10-14）：SPA token 只在内存，localStorage 通常空——cookie 是主通道。
     let riverSession = null;
     let riverBalance = null;
+    // CrowLLM 会话 JWT（CDP 嗅探所得，15 分钟寿命）——crowllm 专属段赋值，账号写入段落 meta
+    let crowllmJwt = null;
     if (site.id === 'river') {
       try {
         const { parseRiverSession, fetchRiverBalance } = await import('./riverClient.js');
@@ -1521,6 +1722,35 @@ async function handleApi(req, res, url) {
       } catch (riverErr) {
         logger.warn('COOKIE-SITE', '{name} 余额抓取异常:{err}', { name: site.name, err: riverErr.message });
         return json(res, 502, { error: '探测站点失败：' + (riverErr.message || '') });
+      }
+    }
+
+    // CrowLLM：钱包数据在 /api/user/self，凭据是登录窗 CDP 嗅探的 15 分钟 JWT
+    //（storage 同形键 crowllm:access-jwt，desktop 侧从 XHR Authorization 头摘取——
+    // 这个 fork 无 session Cookie、密码登录带 Turnstile，服务端持有式凭据全线不通）。
+    // JWT 过期后重开登录窗即可（GitHub 会话持久分区静默重跑 OAuth）。
+    if (site.id === 'crowllm') {
+      try {
+        const { fetchCrowllmWallet } = await import('./crowllmClient.js');
+        const jwt = storage['crowllm:access-jwt'] || null;
+        if (!jwt) {
+          logger.warn('COOKIE-SITE', '{name} 未嗅探到访问 JWT', { name: site.name });
+          return json(res, 400, { error: '未读到 CrowLLM 访问令牌——请在登录窗登录 crowllm.com 并进入钱包页后关闭（CDP 需在页面请求发生时嗅探）' });
+        }
+        const w = await fetchCrowllmWallet(jwt);
+        if (!w.auth) {
+          logger.warn('COOKIE-SITE', '{name} 钱包探测被拒:{code}', { name: site.name, code: w.code });
+          return json(res, 401, { error: '会话不可用，请重新登录 crowllm.com 后再捕获（' + (w.code || '探测失败') + '）' });
+        }
+        identity = w.username || w.email || null;
+        quotaSnapshot = { used: 0, total: w.balanceUsd, isCreditBalance: true, giftUsd: w.giftUsd ?? null, paidUsd: w.paidUsd ?? 0, at: now };
+        // JWT 存进账号 meta：推卡轮实时续查用（15 分钟寿命，过期则下轮 live 401 →
+        // 快照兜底 + dead 标记，用户重开登录窗即恢复全自动）
+        crowllmJwt = jwt;
+        logger.info('COOKIE-SITE', '{name} 钱包探测通过（余额 ${balance}，赠送 {gift}，身份 {identity}）', { name: site.name, balance: w.balanceUsd, gift: w.giftUsd ?? '—', identity: identity || '—' });
+      } catch (cwErr) {
+        logger.warn('COOKIE-SITE', '{name} 钱包抓取异常:{err}', { name: site.name, err: cwErr.message });
+        return json(res, 502, { error: '探测站点失败：' + (cwErr.message || '') });
       }
     }
 
@@ -1618,10 +1848,42 @@ async function handleApi(req, res, url) {
         }
         identity = lxUid ? `uid:${lxUid}` : null;   // 有 uid → 哈希归户；无 → 单例兜底
         quotaSnapshot = { used: 0, total: Number(lxStatus.balance) || 0, isCreditBalance: true };
+        lxSnapshot = Array.isArray(lxStatus.packs) && lxStatus.packs.length ? { packs: lxStatus.packs, at: now } : null;
         logger.info('COOKIE-SITE', '{name} 探测通过（{identity}，签到{signed}，灵点 {balance}）', { name: site.name, identity: lxUid ? 'uid ' + lxUidMasked : '无 uid（单例）', signed: lxStatus.checkedIn ? '已签' : '未签', balance: Number.isFinite(lxStatus.balance) ? lxStatus.balance : '—' });
       } catch (lxErr) {
         logger.warn('COOKIE-SITE', '{name} 任务列表抓取异常:{err}', { name: site.name, err: lxErr.message });
         return json(res, 502, { error: '探测站点失败：' + (lxErr.message || '') });
+      }
+    }
+
+    // Meoo 秒悟：权益接口即探测（带 cookie 返 success:true，未登录 401 NEED_LOGIN）。
+    // 只读——不在捕获时调 entitlement/init，首登积分发放统一走签到线。身份 = user/me 的 user_id。
+    let meooUserId = null;
+    let meooMasked = null;
+    let meooGrants = null;
+    if (site.id === 'meoo') {
+      try {
+        const { fetchMeooEntitlement, fetchMeooIdentity, maskMeooUserId } = await import('./meooClient.js');
+        if (!cookie) {
+          logger.warn('COOKIE-SITE', '{name} 未读到会话 cookie', { name: site.name });
+          return json(res, 400, { error: '未读到 Meoo 登录会话，请在登录窗完成登录后再关闭' });
+        }
+        const ent = await fetchMeooEntitlement(cookie);
+        if (!ent.auth) {
+          logger.warn('COOKIE-SITE', '{name} 权益接口探测被拒:{code}', { name: site.name, code: ent.code });
+          return json(res, 401, { error: '会话不可用，请重新登录该站点后再捕获（探测 401/403）' });
+        }
+        if (!ent.ok) return json(res, 502, { error: '探测站点失败：' + (ent.code || '') });
+        const ident = await fetchMeooIdentity(cookie).catch(() => null);
+        meooUserId = ident?.ok ? ident.userId : null;
+        meooMasked = meooUserId ? maskMeooUserId(meooUserId) : null;
+        if (ent.grants) meooGrants = { grants: ent.grants, at: now };
+        identity = meooUserId ? `uid:${meooUserId}` : null;   // 有 user_id → 哈希归户；无 → 单例兜底
+        quotaSnapshot = { used: 0, total: Number(ent.balance) || 0, isCreditBalance: true };
+        logger.info('COOKIE-SITE', '{name} 探测通过（{identity}，积分 {balance}）', { name: site.name, identity: meooUserId ? 'uid ' + meooMasked : '无 uid（单例）', balance: Number.isFinite(ent.balance) ? ent.balance : '—' });
+      } catch (meooErr) {
+        logger.warn('COOKIE-SITE', '{name} 权益接口抓取异常:{err}', { name: site.name, err: meooErr.message });
+        return json(res, 502, { error: '探测站点失败：' + (meooErr.message || '') });
       }
     }
 
@@ -1659,11 +1921,14 @@ async function handleApi(req, res, url) {
 
     const ih = identityHashOf(mimoUserId || riverSession?.user?.id || msSession?.id || lcSession?.userId || identity);
     const quotaMeta = quotaSnapshot ? { quotaSnapshot: { ...quotaSnapshot, at: now } } : {};
-    const cred = riverSession ? riverSession.accessToken : cookie;   // 落盘的凭据主体
+    // 落盘的凭据主体：river 存 WorkOS access token；crowllm 存嗅探 JWT（推卡轮 Bearer 续查）；
+    // 其余站点存 Cookie 串
+    const cred = riverSession ? riverSession.accessToken : (crowllmJwt || cookie);
     const riverUid = riverSession?.user?.id || null;
     let accountId = null;
     await withAccounts((list) => {
       const hit = list.find((a) => a.provider === site.provider && a.meta?.cookieSiteId === site.id
+        && (Number(a.meta?.cookieSlot) > 1 ? Math.trunc(Number(a.meta?.cookieSlot)) : 1) === cookieSlot
         && (ih ? a.meta?.identityHash === ih : !a.meta?.identityHash));
       // 自动行名：按站点取「产品名 (身份)」形状。此前是四层嵌套三元，增删一个站点就得数括号
       // （撤码道时正是因此改出语法错误）——改成 if 链，增删站点只动一行
@@ -1674,11 +1939,13 @@ async function handleApi(req, res, url) {
       else if (site.id === 'longcat') accName = `LongCat (${identity || '会话'})`;
       else if (site.id === 'lingxi') accName = site.accountName + (lxUidMasked ? `(${lxUidMasked})` : '');   // uid 后缀脱敏（前3后3），归户仍用原始 uid
       else if (site.id === 'dumate') accName = site.accountName + (dumateMasked ? `(${dumateMasked})` : '');   // bceUserId 脱敏后缀，与本机导入同源
+      else if (site.id === 'meoo') accName = site.accountName + (meooMasked ? `(${meooMasked})` : '');   // user_id 脱敏后缀，归户仍用原始
       else accName = site.accountName + (identity ? `(${identity})` : '');
       // 自动行名只在「没手改过且现名属自动名家族」时写入（meta.renamed + isAutoGeneratedName 双闸）
       const autoName = (row) => { if (canAutoRename(site, row)) row.name = accName; };
       if (hit) {
         hit.token = cred;
+        hit.meta.cookieSlot = cookieSlot > 1 ? cookieSlot : undefined;   // 槽 1 是默认（不落标记，老行零迁移）
         if (mimoUserId) { hit.uid = mimoUserId; autoName(hit); }
         if (riverUid) { hit.uid = riverUid; autoName(hit); }
         if (riverSession?.expiresAt) hit.expiresAt = riverSession.expiresAt;
@@ -1699,7 +1966,11 @@ async function handleApi(req, res, url) {
           ...(lcPacks ? { longcatPacks: longcatSnapshot(lcPacks) } : {}),
           ...(lcSession ? { longcatSession: lcSession } : {}),
           ...(lxSnapshot ? { lingxiPacks: lxSnapshot } : {}),
+          ...(crowllmJwt ? { crowllmSession: { jwt: crowllmJwt, capturedAt: now } } : {}),
+          lastProbe: { ok: true, status: 'ok', error: null, at: now },   // 探测已通过——上次 dead/warn 翻绿（自动重放成功后红点不残留）
         };
+        if (meooUserId) { hit.uid = String(meooUserId); autoName(hit); }
+        if (meooGrants) hit.meta.meooGrants = meooGrants;
         if (lcSession?.userId) { hit.uid = String(lcSession.userId); autoName(hit); }
         hit.updatedAt = now;
         accountId = hit.id;
@@ -1709,17 +1980,21 @@ async function handleApi(req, res, url) {
           provider: site.provider,
           token: cred,
           expiresAt: site.id === 'river' ? (riverSession?.expiresAt || undefined) : undefined,
-          uid: mimoUserId || riverUid || (msSession?.id ? String(msSession.id) : undefined) || (lcSession?.userId ? String(lcSession.userId) : undefined) || (lxUid ? String(lxUid) : undefined) || (dumateUserId ? String(dumateUserId) : undefined) || undefined,
+          uid: mimoUserId || riverUid || (msSession?.id ? String(msSession.id) : undefined) || (lcSession?.userId ? String(lcSession.userId) : undefined) || (lxUid ? String(lxUid) : undefined) || (dumateUserId ? String(dumateUserId) : undefined) || (meooUserId ? String(meooUserId) : undefined) || undefined,
           source: 'web-session',
           meta: {
             cookieSiteId: site.id,
+            ...(cookieSlot > 1 ? { cookieSlot } : {}),   // 槽 1 不落标记（=缺省，老行零迁移）
             cookieSiteSession: { cookie, capturedAt: now },
             ...(ih ? { identityHash: ih } : {}),
             ...quotaMeta,
+            ...(meooGrants ? { meooGrants } : {}),
             ...(mimoUserId ? { userId: mimoUserId } : {}),
             ...(mimoBalance ? { mimoBalance } : {}),
             ...(riverSession ? { workosSession: riverSession, workosUser: riverSession.user || {} } : {}),
             ...(riverBalance ? { riverBalance } : {}),
+            ...(crowllmJwt ? { crowllmSession: { jwt: crowllmJwt, capturedAt: now } } : {}),
+            lastProbe: { ok: true, status: 'ok', error: null, at: now },   // 探测已通过——上次 dead/warn 翻绿（自动重放成功后红点不残留）
           ...(msSession ? { msSession, msBalance } : {}),
           ...(lcPacks ? { longcatPacks: longcatSnapshot(lcPacks) } : {}),
           ...(lcSession ? { longcatSession: lcSession } : {}),
@@ -1869,7 +2144,7 @@ async function handleApi(req, res, url) {
 
   // ── 本机检测 / 凭据扫描 ──
   if (p === '/api/local/detect' && method === 'GET') {
-    return json(res, 200, { apps: detectQoderApps(), workbuddyDir: workbuddyAuthDir(), zcode: detectZcode(), mirasim: detectMirasim(), catpaw: detectCatpaw(), trae: detectTrae(), minimax: detectMiniMax(), loomy: detectLoomy(), dumate: detectDumate(), legacy: detectInstalls() });
+    return json(res, 200, { apps: detectQoderApps(), qwenwork: detectQwenworkApps(), workbuddyDir: workbuddyAuthDir(), zcode: detectZcode(), mirasim: detectMirasim(), catpaw: detectCatpaw(), trae: detectTrae(), minimax: detectMiniMax(), loomy: detectLoomy(), dumate: detectDumate(), croli: detectCroli(), legacy: detectInstalls() });
   }
   if (p === '/api/local/scan' && method === 'POST') {
     const existing = await loadAccounts();
@@ -1899,6 +2174,18 @@ async function handleApi(req, res, url) {
         meta: { qoderAuth: c.authJson, qoderAuthFile: c.file },
       }, { source: c.source });
     }
+    // 1.5) 千问办公客户端：解密 auth-v2.dat（v10 safeStorage；整份快照存 meta 供切换写回）
+    try {
+      const qw = await readQwenworkAppAccounts();
+      errors.push(...qw.errors);
+      for (const c of qw.accounts) {
+        addRecord({
+          provider: c.provider, token: c.token, name: c.user.name || c.user.email, uid: c.user.id, email: c.user.email,
+          refreshToken: c.refreshToken, expiresAt: c.expiresAt, source: 'local-app',
+          meta: { qwenworkAuth: c.authJson, qwenworkAuthFile: c.file },
+        }, { source: c.source });
+      }
+    } catch (e) { errors.push({ file: 'QwenWorkCN/auth-v2.dat', error: e.message }); }
     // 2) WorkBuddy 客户端：当前会话 + 历史会话
     const wb = await readWorkbuddySessions();
     errors.push(...wb.errors);
@@ -1961,6 +2248,11 @@ async function handleApi(req, res, url) {
       const dm = await dumateLiveAccount();
       if (dm) addRecord(dm, { source: 'DuMate 当前登录', current: true });
     } catch (e) { errors.push({ file: 'qianfan-desktop-app/auth.json', error: e.message }); }
+    // 8.6) Croli 客户端：直读 %APPDATA%\Croli\auth.json（明文 Clerk JWT，sidecar 自动续期）
+    try {
+      const cl = await croliLiveAccount();
+      if (cl) addRecord(cl, { source: 'Croli 当前登录', current: true });
+    } catch (e) { errors.push({ file: 'Croli/auth.json', error: e.message }); }
     // 9) CodeBuddy IDE 桌面客户端（issue #51）：state.vscdb + Chromium Safe Storage。
     //    与 WorkBuddy 账号体系同源（token 由同一 realm 签发），provider 由 inspectToken 决定；
     //    存储却完全不同（SQLite + DPAPI 加密），所以单列一条线。国内版 / 国际版各试一次。
@@ -2180,6 +2472,29 @@ async function handleApi(req, res, url) {
     }
     // 妙手凭据文件只存 token：当前登录按 token 对齐账号库，避免每轮状态都打网关查 uid
     const cpToken = currentCatpawToken();
+    // 千问办公当前登录 + RT 轮换同步：客户端在登录态时每小时换新 refresh_token，
+    // 把最新快照回写同 uid 账号（token 变了才写），否则账号库里的切换快照 1 小时就作废
+    const qw = await qwenworkCurrentInfo();
+    const qwSync = qw.updates.length
+      && accounts.some((a) => (a.provider === 'qwenwork' || a.provider === 'qwenwork-cn')
+        && a.uid && qw.updates.some((b) => b.provider === a.provider && String(b.uid) === String(a.uid)
+          && (b.authJson.token !== a.token || !a.meta?.qwenworkAuth || a.meta.qwenworkAuth?.token !== b.authJson.token)));
+    if (qwSync) {
+      await withAccounts((list) => {
+        for (const b of qw.updates) {
+          const cur = list.find((a) => a.provider === b.provider && a.uid && b.uid && String(a.uid) === String(b.uid)
+            && a.meta?.qwenworkAuth?.token !== b.authJson.token);
+          if (cur) {
+            cur.meta = { ...(cur.meta || {}), qwenworkAuth: b.authJson, qwenworkAuthFile: b.file };
+            // token 顶层也跟着对齐：客户端刷新后旧 token 已单次作废，不更新会误判「凭据失效」
+            cur.token = b.authJson.token;
+            cur.refreshToken = b.authJson.refreshToken || cur.refreshToken;
+            cur.expiresAt = b.authJson.expiresAt || cur.expiresAt;
+            cur.updatedAt = new Date().toISOString();
+          }
+        }
+      }).catch((e) => logger.warn('DAEMON', '同步 QwenWork 登录快照失败:{err}', { err: e.message }));
+    }
     // MiniMax 国内/国际客户端凭据目录独立（~/.minimax/auth/prod/<cn|en>/），各自可能登录不同账号——
     // 按 token / record-key / uid-cache 三层对齐，分别得出两个当前 uid
     const mmToken = currentMiniMaxToken('cn');
@@ -2236,6 +2551,8 @@ async function handleApi(req, res, url) {
         lingxi: dayKey(Date.now(), 'lingxi'),   // 网页会话签到线（#53）：0 点翻日，徽标/isDone 的日界比对用
         meoo: dayKey(Date.now(), 'meoo'),       // Meoo 首登积分线：同为 0 点翻日
         dumate: dayKey(Date.now(), 'dumate'),   // DuMate 每日登录赠送积分：0 点翻日
+        croli: dayKey(Date.now(), 'croli'),     // Croli 每日签到：0 点翻日
+        zcode: dayKey(Date.now(), 'zcode'),     // ZCode 活动领取：单日活动 0 点刷新——徽标按日界而非 26h 窗口（2026-11-20 用户实测「还有前一天的领取记录」）
       },
       scheduler: await getSchedulerInfo(),
       riskIdentity: riskIdentityAvailable(),
@@ -2258,6 +2575,15 @@ async function handleApi(req, res, url) {
         installed: qoder.apps.some((x) => x.installed), signedIn: qoder.apps.some((x) => x.signedIn), running: qoderRunningCached(),
         cnInstalled: qoder.apps.some((x) => x.installed && x.provider === 'qoder-cn'), intlInstalled: qoder.apps.some((x) => x.installed && x.provider === 'qoder'),
       },
+      qwenworkCurrent: qwenworkCurrentIds(accounts, qw),
+      qwenworkCurrentToken: qw.tokens,
+      qwenworkCurrentUid: qw.uids,
+      // running 走轮询口径（winProc 快照），与 qoder 同理：/api/status 30s 一轮不能串行 spawn tasklist
+      qwenworkClient: {
+        installed: qw.apps.some((x) => x.installed), signedIn: qw.apps.some((x) => x.signedIn), running: qwenworkRunningCached(),
+        cnInstalled: qw.apps.some((x) => x.installed && x.provider === 'qwenwork-cn'), intlInstalled: qw.apps.some((x) => x.installed && x.provider === 'qwenwork'),
+        cnSignedIn: qw.apps.some((x) => x.signedIn && x.provider === 'qwenwork-cn'), intlSignedIn: qw.apps.some((x) => x.signedIn && x.provider === 'qwenwork'),
+      },
       zcodeCurrentUid: currentZcodeUid(),
       zcodeCurrentIdentity: currentZcodeIdentity(),
       zcodeClient: (() => { const d = detectZcode(); return { installed: d.exists, signedIn: d.signedIn, running: zcodeRunningCached() }; })(),
@@ -2277,6 +2603,8 @@ async function handleApi(req, res, url) {
       loomyClient: (() => { const d = detectLoomy(); return { installed: d.clientInstalled, signedIn: d.signedIn, running: d.running }; })(),
       dumateClient: (() => { const d = detectDumate(); return { installed: d.clientInstalled, signedIn: d.signedIn, running: d.running }; })(),
       dumateCurrentUid: readDumateCredential()?.uid || null,
+      croliClient: (() => { const d = detectCroli(); return { installed: d.installed, signedIn: d.signedIn, running: d.running, expired: d.expired }; })(),
+      croliCurrentUid: (() => { const c = readCroliCredential(); return c ? (croliUidOf(c.accessToken) || null) : null; })(),
       keyRequired: panelKeyRequired(),
     });
   }
@@ -2454,7 +2782,15 @@ export async function startDaemon(port = DEFAULT_PORT, host = '127.0.0.1') {
   fs.readFile(PANEL_FILE, 'utf8').then((h) => { panelHtml = h; }).catch(() => {});
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, 'http://localhost');
+    // URL 解析必须独立收口（10router#114 同款崩溃面）：畸形请求行让 new URL 同步 throw，
+    // 在 async handler 里变成 unhandledRejection → Node ≥15 默认杀进程——面板进程被杀
+    // = 全部签到调度器丢失。坏请求一律 400，不让它离开这里。
+    let url;
+    try {
+      url = new URL(req.url, 'http://localhost');
+    } catch {
+      return json(res, 400, { error: 'malformed request line' });
+    }
     try {
       const denied = rejectForeignRequest(req.headers, host, url.pathname);
       if (denied) {
@@ -2511,7 +2847,9 @@ export async function startDaemon(port = DEFAULT_PORT, host = '127.0.0.1') {
         if (!cfg.endpoint || !cfg.key) return json(res, 503, { error: '未配置 10Router 地址与虚拟 key' });
         // 已排除的渠道不回源（10R 端不该再留着这张卡——留给用户侧删卡；这里只拒绝刷新）
         const disabled = Array.isArray(cfg.quotaPushDisabledProviders) ? cfg.quotaPushDisabledProviders : [];
-        const sourceFamily = /^(minimax-free|xiaomi-mimo|river|modelscope|longcat|tokenharbor|lingxi)-/.exec(source);
+        // 多段 family 前缀长的在前（qwenwork-cn 若排在 qwenwork 后会被短前缀先吞掉，
+        // familyProvider 归错线、410 拦截失效）
+        const sourceFamily = /^(minimax-free|xiaomi-mimo|river|modelscope|longcat|tokenharbor|lingxi|qwenwork-cn|qwenwork|crowllm)-/.exec(source);
         const familyProvider = sourceFamily ? sourceFamily[1] : (source === 'tokenharbor' ? 'tokenharbor' : null);
         if (familyProvider && disabled.includes(familyProvider)) {
           return json(res, 410, { error: '该渠道的额度卡推送已关闭（CreditDaddy 账号管理弹窗可重新开启）' });
@@ -2601,11 +2939,48 @@ export async function startDaemon(port = DEFAULT_PORT, host = '127.0.0.1') {
       const onListening = () => {
         server.off('error', onError);
         const bound = server.address().port;
-        logger.info('DAEMON', 'CreditDaddy 守护进程已启动:http://{host}:{port}', { host, port: bound });
-        if ((host === '0.0.0.0' || host === '::') && !panelKeyRequired()) {
-          logger.warn('DAEMON', '监听 0.0.0.0 且未设置 CREDITDADDY_PASSWORD —— 局域网内任何人可访问账号 API,建议设置访问密钥', {});
-        }
-        resolve({ server, port: bound });
+        // 自探防线（2026-11-19 双实例事故，结构修复）：Windows 上 0.0.0.0 通配绑定会与已存在的
+        // 127.0.0.1 精确绑定【共存】（EADDRINUSE 不触发）——本机 0.9.1 旧 daemon 与新版同端口
+        // 双服务、数据目录混写的事故即此成因。listen 成功后立刻探 127.0.0.1 的回环：应答方
+        // version 与自己不一致 = 端口被旧版本占着，断开自换下个端口，绝不与它共端口的混写。
+        const selfProbe = () => new Promise((done) => {
+          const probeHost = LOOPBACK_HOSTS.has(host) ? host : '127.0.0.1';
+          const req = http.request(
+            { host: probeHost, port: bound, path: '/api/status', method: 'GET', headers: { Host: `${probeHost}:${bound}` } },
+            (res) => {
+              const chunks = [];
+              res.on('data', (c) => chunks.push(c));
+              res.on('end', () => {
+                let version = null;
+                try { version = JSON.parse(Buffer.concat(chunks).toString('utf8'))?.version || null; } catch {}
+                done(version);
+              });
+            },
+          );
+          req.on('error', () => done(null));
+          req.setTimeout(2000, () => { req.destroy(); done(null); });
+          req.end();
+        });
+        selfProbe().then((servingVersion) => {
+          if (servingVersion && servingVersion !== APP_VERSION) {
+            server.close();
+            attempts += 1;
+            if (attempts < 100 && !triedFallback) {
+              logger.error('DAEMON', '端口 {port} 被旧版本实例（v{serving}）占用——双服务会混写数据目录，换试 {next}。请卸载旧版（如 npm uninstall -g creditdaddy）或 creditdaddy stop', { port: bound, serving: servingVersion, next: bound + 1 });
+              setTimeout(() => bind(bound + 1), 30);
+            } else {
+              logger.error('DAEMON', '连续多个端口都有异版本实例在响应——疑似系统异常，回退随机端口', {});
+              triedFallback = true;
+              setTimeout(() => bind(0), 30);
+            }
+            return;
+          }
+          logger.info('DAEMON', 'CreditDaddy 守护进程已启动:http://{host}:{port}', { host, port: bound });
+          if ((host === '0.0.0.0' || host === '::') && !panelKeyRequired()) {
+            logger.warn('DAEMON', '监听 0.0.0.0 且未设置 CREDITDADDY_PASSWORD —— 局域网内任何人可访问账号 API,建议设置访问密钥', {});
+          }
+          resolve({ server, port: bound });
+        });
       };
       server.once('error', onError);
       server.once('listening', onListening);

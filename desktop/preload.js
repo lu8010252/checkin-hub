@@ -11,12 +11,15 @@ contextBridge.exposeInMainWorld('creditdaddy', {
   /**
    * @param {string} url 必须是 https:// 开头
    * @param {{persistKey?: string}} [opts] persistKey='cookie-site-<id>' → 持久登录分区
-   *   （本窗登录一次，下一轮捕获/重探复用会话免二次登录）；缺省 = 一次性隐私窗。
+   *   （本窗登录一次，下一轮捕获/重探复用会话免二次登录）；'cookie-site-<id>-s<N>'（N 2~9）
+   *   → 该站点的第 N 个会话槽（Chrome 多 profile 式多登录池并存）；缺省 = 一次性隐私窗。
    * @returns {Promise<{ok: boolean, error?: string}>}
    */
   openAuthWindow: (url, opts) => ipcRenderer.invoke('open-auth-window', String(url || ''), opts),
   /** 抹掉某站点持久登录分区的存储（「清除已存会话」）@returns {Promise<{ok: boolean, error?: string}>} */
   clearCookieSiteSession: (persistKey) => ipcRenderer.invoke('clear-cookie-site-session', String(persistKey || '')),
+  /** Google 会话槽状态探针（slot 1-6）：{ ok, cookieCount, hasSession } @returns {Promise<object>} */
+  googleSlotState: (slot) => ipcRenderer.invoke('google-slot-state', Number(slot) || 1),
   /** 打开本机 ZCode 客户端 @returns {Promise<{ok: boolean, error?: string}>} */
   openZcodeClient: () => ipcRenderer.invoke('open-zcode-client'),
   /** 打开本机 mirasim 客户端 @returns {Promise<{ok: boolean, error?: string}>} */
@@ -27,6 +30,8 @@ contextBridge.exposeInMainWorld('creditdaddy', {
   openTraeClient: (variant) => ipcRenderer.invoke('open-trae-client', variant ? String(variant) : undefined),
   /** 打开本机 Qoder 客户端（按渠道：qoder / qoder-cn）@returns {Promise<{ok: boolean, error?: string}>} */
   openQoderClient: (provider) => ipcRenderer.invoke('open-qoder-client', String(provider || 'qoder')),
+  /** 打开本机千问办公客户端（按渠道：qwenwork 国际版 / qwenwork-cn 国内版）@returns {Promise<{ok: boolean, error?: string}>} */
+  openQwenworkClient: (provider) => ipcRenderer.invoke('open-qwenwork-client', String(provider || 'qwenwork-cn')),
   openDoubaoClient: () => ipcRenderer.invoke('open-doubao-client'),
   /** 打开本机 MiniMax Code 客户端 @returns {Promise<{ok: boolean, error?: string}>} */
   openMiniMaxClient: () => ipcRenderer.invoke('open-minimax-client'),
@@ -34,6 +39,8 @@ contextBridge.exposeInMainWorld('creditdaddy', {
   openLoomyClient: () => ipcRenderer.invoke('open-loomy-client'),
   /** 打开本机 DuMate 百度搭子客户端 @returns {Promise<{ok: boolean, error?: string}>} */
   openDuMateClient: () => ipcRenderer.invoke('open-dumate-client'),
+  /** 打开本机 Croli 客户端 @returns {Promise<{ok: boolean, error?: string}>} */
+  openCroliClient: () => ipcRenderer.invoke('open-croli-client'),
   /** 打开本机 WorkBuddy 客户端（flavor: 'cn' 国内版 WorkBuddy / 'intl' 国际版 WorkBuddyAI）@returns {Promise<{ok: boolean, error?: string}>} */
   openWorkbuddyClient: (flavor) => ipcRenderer.invoke('open-workbuddy-client', String(flavor || 'cn')),
   /** 打开本机 CodeBuddy IDE（flavor: 'cn' 国内版 CodeBuddy CN / 'intl' 国际版 CodeBuddy）@returns {Promise<{ok: boolean, error?: string}>} */

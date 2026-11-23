@@ -23,13 +23,45 @@ import { fetchDoubaoStatus, checkinDoubao } from './doubaoClient.js';
 import { checkinLingxi, fetchLingxiQuota } from './lingxiClient.js';
 import { checkinMeoo, fetchMeooQuota } from './meooClient.js';
 import { checkinDumate, fetchDumateQuota } from './dumateClient.js';
+import { checkinCroli, fetchCroliQuota, verifyCroliAccount } from './croliClient.js';
 import { fetchLoomyQuota, verifyLoomyAccount } from './loomyClient.js';
+import { fetchUserinfo as fetchQwenworkUserinfo, fetchQuotaUsage as fetchQwenworkQuota } from './qwenworkClient.js';
 /** 从 userinfo 响应中挑一个可读的显示名 */
 export function displayNameFrom(ui) {
   const pick = [ui?.nickname, ui?.name, ui?.username, ui?.email]
     .map((v) => (typeof v === 'string' ? v.trim() : ''))
     .find(Boolean);
   return pick || null;
+}
+
+/**
+ * 千问办公 account-context → 统一积分结构。个人版是积分余额制（quota.total/used 常为
+ * null，remaining = 剩余积分，实测 899.99），口径与 Croli 积分余额一致：一条余额行，
+ * 套餐名（个人基础版等）挂 plan 字段给额度卡副标题用。
+ * biz/团队账号 remaining 可能为 null 而 total/used 有值——按 10R 同接口口径用
+ * total-used 兜底，别把 800 积分算成 0 并误判「已用尽」。
+ */
+export function normalizeQwenworkQuota(data) {
+  const q = data?.quota || {};
+  const plan = data?.plan || null;
+  const total = Number(q.total);
+  const used = Number(q.used);
+  // 先显式判 null/undefined 再看数字——Number(null) 是 0 且 finite，直接 Number.isFinite
+  // 会把显式 null 当成真 0
+  const balance = q.remaining !== null && q.remaining !== undefined && Number.isFinite(Number(q.remaining))
+    ? Number(q.remaining)
+    : Number.isFinite(total) && total > 0 ? Math.max(0, total - (Number.isFinite(used) ? used : 0))
+    : 0;
+  const parts = [{ name: '积分余额', total: balance, used: 0, remaining: balance }];
+  return {
+    unit: '积分',
+    plan: plan?.name || null,
+    total: balance,
+    used: 0,
+    remaining: balance,
+    parts,
+    exceeded: Boolean(q.exceeded) || balance <= 0,
+  };
 }
 
 /** Qoder /api/v2/quota/usage → 统一积分结构；detail 为网页端逐资源包明细（可选，已按 uid 校验） */
@@ -127,6 +159,16 @@ const PRODUCTS = {
     quota: async (account, ctx = {}) => normalizeQoderQuota(await fetchQuotaUsage(account), await qoderWebDetail(account, ctx)),
     verify: async (account) => {
       const ui = await fetchUserinfo(account);
+      return { name: displayNameFrom(ui), uid: typeof ui?.id === 'string' ? ui.id : null, email: ui?.email || null };
+    },
+  },
+  // 千问办公：双线同构（gateway.qwenwork.ai / .cn），资料与配额都从 account-context 一次取全。
+  // 无签到口径（个人版积分靠订阅/活动发放，没找到稳定的每日领取端点），调度器自动跳过。
+  qwenwork: {
+    label: '千问办公',
+    quota: async (account) => normalizeQwenworkQuota(await fetchQwenworkQuota(account)),
+    verify: async (account) => {
+      const ui = await fetchQwenworkUserinfo(account);
       return { name: displayNameFrom(ui), uid: typeof ui?.id === 'string' ? ui.id : null, email: ui?.email || null };
     },
   },
@@ -280,7 +322,7 @@ const PRODUCTS = {
     // 本机导入（解密客户端 auth.json）/ 扫码登录（纯 HTTP 二维码）/ 网页会话捕获（登录窗）。
     // 「签到」= 调控制台 loginBonus 领取每日登录赠送积分；验证 = user/info 取 bceUserId 身份。
     // 同步到 10Router 时直接作为 dumate 渠道的 apiKey 消费。
-    checkin: (account) => checkinDumate(account),
+    checkin: (account, ctx) => checkinDumate(account, ctx),
     quota: (account) => fetchDumateQuota(account),
     verify: async (account) => {
       const { fetchDumateIdentity } = await import('./dumateClient.js');
@@ -294,6 +336,22 @@ const PRODUCTS = {
     label: '讯飞 Loomy',
     quota: (account) => fetchLoomyQuota(account),
     verify: (account) => verifyLoomyAccount(account),
+  },
+  croli: {
+    label: 'Croli',
+    // 独立产品线（2026-11-20）：凭据 = Clerk access token（JWT 24h + refresh 轮换），
+    // 两条线同形：本机导入（读 %APPDATA%\Croli\auth.json，sidecar 自动续期）/
+    // 浏览器登录（CD 自造 OAuth PKCE，clerk.croli.net）。
+    // 「签到」= POST ops/checkin（ops/home 先查 daily-checkin 任务状态，幂等）；
+    // 验证 = balance 200 即有效，uid 取 JWT sub 归户。
+    checkin: (account, ctx) => checkinCroli(account, ctx),
+    quota: (account, ctx) => fetchCroliQuota(account, ctx),
+    verify: async (account) => {
+      const v = await verifyCroliAccount(account);
+      if (!v.auth) { const e = new Error(v.error || 'Croli 凭据已失效，请重新本机导入或浏览器登录'); e.auth = true; throw e; }
+      if (!v.ok) throw new Error(v.error || 'Croli 身份验证失败');
+      return { name: v.name || null, uid: v.uid ? String(v.uid) : null };
+    },
   },
   // 码道 CodeArts（issue #40）已于 2026-10-30 撤下：华为云控制台会话受闲置超时 +
   // WAF 指印绑定，本机无法续期，实测当日内即失效，无法支撑每日定时签到。详见

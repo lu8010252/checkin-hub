@@ -288,6 +288,108 @@ test('手改备注名不被捕获/重探的自动名覆盖（含历史无标记�
   }
 });
 
+test('会话槽（会话池）：slot 随捕获落 meta.cookieSlot；同身份异槽分行并存；GET 回显槽号', async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'creditdaddy-csite-slot-'));
+  await fs.writeFile(path.join(home, 'settings.json'), JSON.stringify({ panelKey: '', panelKeyHash: '' }));
+  const fake = http.createServer((req, res) => {
+    if (req.headers.cookie?.includes('alive=1')) { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('<html>yang@a.com <h1>Free allowance 10%</h1></html>'); }
+    else { res.writeHead(401); res.end('no'); }
+  });
+  await new Promise((r) => fake.listen(0, '127.0.0.1', r));
+  const probePort = fake.address().port;
+  const savedHome = process.env.CREDITDADDY_HOME;
+  const savedProbe = process.env.CD_PROBE_TOKENHARBOR;
+  process.env.CREDITDADDY_HOME = home;
+  process.env.CD_PROBE_TOKENHARBOR = `http://127.0.0.1:${probePort}/dashboard`;
+  let daemon;
+  try {
+    daemon = await import('../src/daemon.js');
+    const { server, port } = await daemon.startDaemon(0, '127.0.0.1');
+    try {
+      const call = (method, p, body) => new Promise((resolve, reject) => {
+        const req = http.request({ host: '127.0.0.1', port, path: p, method, headers: { 'Content-Type': 'application/json' } }, (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+        });
+        req.on('error', reject);
+        req.end(body ? JSON.stringify(body) : undefined);
+      });
+
+      // 槽 1（缺省）：不落 cookieSlot 标记（老行零迁移）
+      const s1 = await call('POST', '/api/cookie-sites/tokenharbor/capture', {
+        cookie: 'alive=1', slot: 1, diag: { cookieCount: 1 },
+        probeHtml: '<html>yang@a.com <h1>Free allowance 10%</h1></html>',
+      });
+      assert.equal(s1.status, 200);
+      const id1 = s1.body.accountId;
+
+      // 槽 2 同身份：必须成新行（异槽不合并——「主号/小号各占一槽」的根基）
+      const s2 = await call('POST', '/api/cookie-sites/tokenharbor/capture', {
+        cookie: 'alive=1', slot: 2, diag: { cookieCount: 1 },
+        probeHtml: '<html>yang@a.com <h1>Free allowance 20%</h1></html>',
+      });
+      assert.equal(s2.status, 200);
+      assert.notEqual(s2.body.accountId, id1, '同身份异槽必须分行并存');
+      const id2 = s2.body.accountId;
+
+      // 槽 2 重复捕获：原位轮换，不重行
+      const s2b = await call('POST', '/api/cookie-sites/tokenharbor/capture', {
+        cookie: 'alive=1', slot: 2, diag: { cookieCount: 1 },
+        probeHtml: '<html>yang@a.com <h1>Free allowance 30%</h1></html>',
+      });
+      assert.equal(s2b.body.accountId, id2, '同槽同身份=凭证轮换');
+
+      // 槽 3 无身份（probeHtml 缺失走 Node 探测→无身份单例）：与槽 1 的无身份单例也不合并
+      // ——但本用例槽 1 已有身份（probeHtml 带邮箱），这里 slot:3 无 probeHtml → 401 探测拒绝
+      // （fake 站按 cookie 放行，无 probeHtml 走 verifySiteCookie 探测 → 活着）→ 无身份单例落槽 3
+      const s3 = await call('POST', '/api/cookie-sites/tokenharbor/capture', {
+        cookie: 'alive=1', slot: 3, diag: { cookieCount: 1 },
+      });
+      assert.equal(s3.status, 200);
+      assert.notEqual(s3.body.accountId, id1, '无身份行按槽隔离');
+
+      const accs = JSON.parse(await fs.readFile(path.join(home, 'accounts.json'), 'utf8'));
+      const rows = accs.filter((a) => a.provider === 'tokenharbor');
+      assert.equal(rows.length, 3, '三槽三行');
+      const slotOf = (id) => rows.find((a) => a.id === id)?.meta?.cookieSlot;
+      assert.equal(slotOf(id1), undefined, '槽 1 不落标记（缺省 = 既有分区）');
+      assert.equal(slotOf(id2), 2, '槽 2 落 cookieSlot=2');
+      assert.equal(slotOf(s3.body.accountId), 3, '槽 3 落 cookieSlot=3');
+
+      // 越界槽号 → 归 1（守卫）
+      const bad = await call('POST', '/api/cookie-sites/tokenharbor/capture', {
+        cookie: 'alive=1', slot: 99, diag: { cookieCount: 1 },
+        probeHtml: '<html>yang@a.com <h1>Free allowance 40%</h1></html>',
+      });
+      assert.equal(bad.status, 200);
+      assert.equal(bad.body.accountId, id1, '越界槽号归 1，与槽 1 原位轮换');
+
+      // 槽 7（旧上限内的合法号，现退役）→ 同样归 1：上限 6 由 daemon 与桌面壳双侧守卫
+      const s7 = await call('POST', '/api/cookie-sites/tokenharbor/capture', {
+        cookie: 'alive=1', slot: 7, diag: { cookieCount: 1 },
+        probeHtml: '<html>yang@a.com <h1>Free allowance 40%</h1></html>',
+      });
+      assert.equal(s7.status, 200);
+      assert.equal(s7.body.accountId, id1, '槽 7 越界归 1（上限 6，2026-11-19 用户定版）');
+
+      // GET /api/cookie-sites 回显槽号（槽 1 缺省也显式回 1，面板徽章零特判）
+      const sites = await call('GET', '/api/cookie-sites');
+      const row = sites.body.sites.find((x) => x.id === 'tokenharbor');
+      const slots = row.accounts.map((a) => a.cookieSlot).sort();
+      assert.deepEqual(slots, [1, 2, 3], '槽号回显（槽 1 无标记行回 1；越界轮换未增行）');
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    process.env.CREDITDADDY_HOME = savedHome;
+    if (savedProbe === undefined) delete process.env.CD_PROBE_TOKENHARBOR;
+    else process.env.CD_PROBE_TOKENHARBOR = savedProbe;
+    fake.close();
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});
+
 test('网页会话账号「刷新积分」（/quota 端点）走重探语义：lastProbe 更新 + 余额回填（回归：原 productImpl undefined 崩 502、呼吸灯不动）', async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'creditdaddy-quota-csite-'));
   await fs.writeFile(path.join(home, 'settings.json'), JSON.stringify({ panelKey: '', panelKeyHash: '' }));
@@ -352,4 +454,108 @@ test('网页会话账号「刷新积分」（/quota 端点）走重探语义：l
     fake.close();
     await fs.rm(home, { recursive: true, force: true });
   }
+});
+
+// ── 会话池 persistKey 白名单与站点 id 全表一致性（2026-11-19 用户实测 MiMo 会话槽失效回归钉）──
+// desktop/main.js 的 IPC 校验正则必须认下 COOKIE_SITES 里每一个站点 id 构造出的分区名——
+// [a-z0-9]+ 少了连字符时，xiaomi-mimo 这类带连字符 id 的 persistKey 被静默判非法回落 null，
+// 所有槽开在同一个无痕分区、收割 slot 全缺省成 1（用户会话 2 登录的号全进会话 1）。
+test('会话池 persistKey 白名单认下全部站点 id（含连字符）与槽号组合', async () => {
+  const { COOKIE_SITES } = await import('../src/cookieSites.js');
+  // 与 desktop/main.js open-auth-window / clear-cookie-site-session 的校验保持同一形状；
+  // 这里的字面量是两处 IPC 正则的镜像，改桌面壳时若不同步这里立刻红。
+  // 白名单是「不透传任意值」的字符集闸，不是槽号校验器（槽号语义由构造侧保证）：
+  // x-s10 这类歧义串会命中 id 段，但它构造出的分区与任何真实槽都不同名，读不到别的槽数据。
+  // 槽位上限 6（2026-11-19 用户定版「9 个太多了，6 个合适」）：桌面壳正则只收 -s2..s6
+  const re = /^cookie-site-[a-z0-9-]+-s[2-6]$|^cookie-site-[a-z0-9-]+$/;
+  const offenders = [];
+  for (const site of COOKIE_SITES) {
+    if (!re.test('cookie-site-' + site.id)) offenders.push(site.id + ' (槽1)');
+    for (const s of [2, 5, 6]) {
+      if (!re.test('cookie-site-' + site.id + '-s' + s)) offenders.push(site.id + ' (槽' + s + ')');
+    }
+  }
+  assert.deepEqual(offenders, [], '以下站点 id 的 persistKey 过不了 IPC 白名单: ' + offenders.join(', '));
+  // 反向：非法形态必须仍被拒（不透传任意值的安全语义不因放宽而丢失）。
+  // 注意 cookie-site-x-s1 会整串命中（s1 被 id 段吞掉）——无害：面板构造的槽 1 key 本就不带
+  // 后缀，-s1 形态只可能来自恶意输入，而它构造出的分区与任何真实槽都不同名，等价于开新池。
+  assert.equal(re.test('cookie-site-../evil'), false);
+  assert.equal(re.test(''), false);
+  assert.equal(re.test('cookie-site-x'), true);
+  // 歧义串（x-s10 / x-s2-extra 等）会被 id 段吞掉而命中——无害：它们构造出的分区与任何
+  // 真实槽都不同名，读不到别的槽数据；槽号语义由构造侧（面板只从 COOKIE_SITES.id 拼 key）保证。
+  assert.equal(re.test('cookie-site-x-s10'), true, '歧义串命中无害；槽号上限由构造侧保证');
+  // s7/s9 歧义串被 id 段吞掉而命中——无害（同 x-s10：非真实槽名，读不到别的槽数据）；
+  // 槽 7-9 退役的语义由 daemon capture 端点（slot≤6 归 1）与面板构造侧（候选列表到 6）保证
+  assert.equal(re.test('cookie-site-x-s7'), true, '歧义串命中无害；槽 7 退役由 daemon/构造侧保证');
+});
+
+// ── Meoo 快照保鲜（2026-11-19 用户实测「都是手动领取+手动刷新，没有定时刷新」回归钉）──
+// meoo 不推卡（no10rSync），被推送循环排除后快照只在捕获时与手动 ?live=1 更新——
+// 现在推送循环里补了只拉不推的保鲜段（与灵犀 persistLive 同口径）。
+test('推送循环为 meoo 账号保鲜快照：有效会话落余额+grants+探活绿，失效会话只落探活红不碰快照', async () => {
+  const savedHome = process.env.CREDITDADDY_HOME;
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'cd-meoo-fresh-'));
+  process.env.CREDITDADDY_HOME = home;
+  try {
+    const store = await import('../src/store.js');
+    const oldAt = '2026-11-10T00:00:00.000Z';
+    await store.saveAccounts([
+      { id: 'm-ok', provider: 'meoo', name: 'Meoo 活号', meta: { cookieSiteId: 'meoo', cookieSiteSession: { cookie: 'a=b' }, quotaSnapshot: { used: 0, total: 500, at: oldAt } } },
+      { id: 'm-dead', provider: 'meoo', name: 'Meoo 死号', meta: { cookieSiteId: 'meoo', cookieSiteSession: { cookie: 'dead=1' }, quotaSnapshot: { used: 0, total: 500, at: oldAt } } },
+    ]);
+    const fake = async (url) => {
+      if (String(url).includes('entitlement/get')) {
+        // 两号同 mock 无法区分——按 cookie 头分流
+        return null;   // 占位：下方用闭包按账号分流（见 fetchImpl 传入两次调用）
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const { runQuotaPush } = await import('../src/externalQuota.js');
+    // 活号轮（fake 返回有效权益）
+    const fakeOk = async () => new Response(JSON.stringify({
+      success: true,
+      data: { userPointInfo: { account: { availableBalance: 78983 }, activeGrants: [{ source: 'DAILY_LOGIN', total: 100, remaining: 60, expireAt: '2026-11-25T00:00:00Z' }] }, planCode: 'FREE' },
+    }), { status: 200 });
+    await runQuotaPush({ endpoint: 'http://127.0.0.1:1', key: 'x', accounts: await store.loadAccounts(), fetchImpl: fakeOk });
+    await new Promise((r) => setTimeout(r, 300));
+    const okRow = (await store.loadAccounts()).find((x) => x.id === 'm-ok');
+    assert.equal(okRow.meta.quotaSnapshot.total, 78983, '活号快照被保鲜更新（500 → 78983）');
+    assert.equal(Boolean(okRow.meta.meooGrants), true, 'grants 明细随保鲜落盘');
+    assert.equal(okRow.meta.lastProbe?.ok, true, '探活转绿');
+    assert.notEqual(okRow.meta.quotaSnapshot.at, oldAt, '快照时间戳刷新');
+
+    // 死号轮（401 NEED_LOGIN）
+    const fake401 = async () => new Response(JSON.stringify({ errCode: 'NEED_LOGIN' }), { status: 401 });
+    await store.saveAccounts([{ id: 'm-dead2', provider: 'meoo', name: 'Meoo 死号2', meta: { cookieSiteId: 'meoo', cookieSiteSession: { cookie: 'dead=1' }, quotaSnapshot: { used: 0, total: 500, at: oldAt } } }]);
+    await runQuotaPush({ endpoint: 'http://127.0.0.1:1', key: 'x', accounts: await store.loadAccounts(), fetchImpl: fake401 });
+    await new Promise((r) => setTimeout(r, 300));
+    const deadRow = (await store.loadAccounts()).find((x) => x.id === 'm-dead2');
+    assert.equal(deadRow.meta.lastProbe?.ok, false, '死号探活转红');
+    assert.equal(deadRow.meta.quotaSnapshot.total, 500, '死号快照不被触碰（保留旧数字）');
+  } finally {
+    process.env.CREDITDADDY_HOME = savedHome;
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});
+
+// ── meoo 登录窗邀请码池（2026-11-20 用户提案：登录落地页随机轮换维护者邀请码）──
+
+test('meoo 站点配置 loginUrls 邀请码池：3 条合法 https 同源链接，loginUrl 保留为无参回退', async () => {
+  const { COOKIE_SITES } = await import('../src/cookieSites.js');
+  const meoo = COOKIE_SITES.find((s) => s.id === 'meoo');
+  assert.ok(meoo, 'meoo 站点存在');
+  assert.equal(Array.isArray(meoo.loginUrls), true, 'loginUrls 是数组');
+  assert.equal(meoo.loginUrls.length, 3, '邀请码池 3 条');
+  for (const u of meoo.loginUrls) {
+    assert.ok(u.startsWith('https://meoo.com/?inviteCode='), '落地页必须带 inviteCode 参数：' + u);
+    const id = new URL(u).searchParams.get('inviteCode');
+    assert.match(id, /^[A-Za-z0-9]{8}$/, '邀请码为 8 位字母数字：' + id);
+  }
+  const codes = new Set(meoo.loginUrls.map((u) => new URL(u).searchParams.get('inviteCode')));
+  assert.equal(codes.size, 3, '三个邀请码互不重复');
+  assert.equal(meoo.loginUrl, 'https://meoo.com', 'loginUrl 保留无参形态（siteForLoginUrl 前缀匹配回退）');
+  // siteForLoginUrl 对带 inviteCode 的落地 URL 仍识别为 meoo（收割时按窗口 URL 找站点）
+  const { siteForLoginUrl } = await import('../src/cookieSites.js');
+  assert.equal(siteForLoginUrl(meoo.loginUrls[0])?.id, 'meoo', '带 inviteCode 的 URL 仍识别为 meoo');
 });

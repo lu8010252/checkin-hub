@@ -14,11 +14,15 @@
 
 import crypto from 'node:crypto';
 import { buildExportPayload, sealTransfer } from './transfer.js';
+import { liveToAccount as croliLiveAccount } from './croliLocal.js';
+import { logger } from './logger.js';
 
 /** CreditDaddy provider → 10Router 连接类型。留空 / 缺失 = 该产品暂不同步。 */
 export const TENROUTER_PROVIDER_MAP = {
   qoder: 'qoder',
   'qoder-cn': 'qoder-cn',
+  qwenwork: 'qwenwork',              // 10R 原生 qwenwork 渠道（设备码流同款）——access-only 同步（ROTATING_RT_SYNC_PROVIDERS）
+  'qwenwork-cn': 'qwenwork-cn',
   workbuddy: 'codebuddy-cn',
   'workbuddy-intl': 'codebuddy-intl',
   minimax: 'minimax-code',             // #55：MiniMax 国内订阅线 → 10R minimax-code
@@ -29,11 +33,30 @@ export const TENROUTER_PROVIDER_MAP = {
   loomy: 'loomy',
   dumate: 'dumate',                  // 10R #113：DuMate 百度搭子 web-cookie 渠道
   lingxi: 'lingxi',                  // 10R #127：WPS 灵犀 web 会话渠道（token=完整 WPS Cookie 罐，api-key 形态直推）
-  meoo: 'meoo',                      // #65：Meoo 独立产品线 → 10R meoo（OAuth 行或控制面 Key 行）
+  croli: 'croli',                    // 10R #156：Clerk OAuth 渠道——access-only 同步（ROTATING_RT_SYNC_PROVIDERS，见下）
+  // ⚠ meoo 不再同步（test.12 实测）——rotating refresh token 双副本死锁，机制沉淀：
+  //   这类 provider 的 rt 是**单次使用制**：任一侧拿 rt 换新 access，服务端立即作废
+  //   旧 rt。rt 是一次性票据不是密钥，无法「复制」——同步过去后 CD 与 10R 各持一份
+  //   快照，谁先刷新谁的另一侧就恒 invalid_grant，且无从恢复（只剩重新授权）。
+  //   10R 的 meoo 连接改由 10R 侧自行管理（扫码 / 控制面 Key）。
+  //   同类 provider（Clerk 系 croli 等）的正确接法见 croli 行：同步只推 accessToken、
+  //   刷新权收敛在 CD（ROTATING_RT_SYNC_PROVIDERS + resyncCroliAccessToken 自动重推）。
   // zcode → glm：等 zcode 反代就绪后补一行（同步流程已就绪，无需改代码）
 };
 
 export const mapProviderId = (provider) => TENROUTER_PROVIDER_MAP[provider] || null;
+
+/**
+ * rotating refresh token 的 provider：同步只推 accessToken（rt 剥空）。
+ * rt 单次使用制下两副本必然互杀（meoo test.12 事故口径，见映射表注释）——
+ * 刷新权收敛在 CD：CD 侧 token 变化后由 resyncCroliAccessToken() 自动重推，
+ * 10R 端只持 access、从不触发轮换，token 过期前总有新值续上。
+ * apikey 通道（buildConnPayload）本来只带 a.token，天然符合，无需处理。
+ */
+// 千问办公同口径：ory_rt_ 单次轮换（官方客户端每小时换新），CD/10R 两副本必互杀——
+// 同步只推 accessToken（约 7 天有效），RT 留在客户端本机；客户端运行时 CD 的 status
+// 轮询会把最新 token 同步回账号库，下次手动同步即续上 10R 侧
+const ROTATING_RT_SYNC_PROVIDERS = new Set(['croli', 'qwenwork', 'qwenwork-cn']);
 
 const TIMEOUT_MS = 60_000;
 
@@ -133,23 +156,6 @@ async function syncViaProviders({ endpoint, key, groups }) {
  * - 通用站点 meta.cookieSiteSession（tokenharbor 等,10R 卡片直接读 creditDaddyWebSession）
  */
 export function buildConnPayload(a, target) {
-  // Meoo 控制面 Key 行（issue #65）：apiKey 字段不放 Key——10R transfer 侧按
-  // 「meoo 且无 accessToken」识别 Key 行，凭证读 providerSpecificData.meooControlKey；
-  // OAuth 行走默认形状（accessToken/refreshToken 由 blob 顶层承载）
-  if (a.provider === 'meoo' && String(a.token || '').startsWith('meoo_ak_')) {
-    return {
-      provider: target,
-      name: connName(a),
-      providerSpecificData: {
-        meooControlKey: a.token,
-        creditDaddySync: true,
-        userId: a.uid || null,
-        ...(a.meta?.meooProject?.urlId ? { projectUrlId: a.meta.meooProject.urlId } : {}),
-        ...(a.meta?.meooProject?.apiKey ? { projectApiKey: a.meta.meooProject.apiKey } : {}),
-        ...(a.meta?.meooProject?.akStatus ? { akStatus: a.meta.meooProject.akStatus } : {}),
-      },
-    };
-  }
   const body = { provider: target, apiKey: a.token, name: connName(a) };
   const qc = a.meta?.qoderWebSession?.cookie && String(a.provider).startsWith('qoder') ? a.meta.qoderWebSession : null;
   const sc = a.meta?.cookieSiteSession?.cookie ? a.meta.cookieSiteSession : null;
@@ -179,16 +185,6 @@ export async function syncAccountsTo10r({ endpoint, key, adminPassword, accounts
   if (!endpoint) throw Object.assign(new Error('尚未配置 10Router 地址'), { code: 'NOT_CONFIGURED' });
   if (!key && !adminPassword) throw Object.assign(new Error('尚未配置 10Router 虚拟 key'), { code: 'NOT_CONFIGURED' });
 
-  // Meoo Key 行 AK 预解析（issue #65）：推送前 best-effort 拿项目 urlId + 项目 AK，
-  // 连接落地即用（不解析则 10R 侧首次聊天/模型目录懒解析）。失败不阻断同步。
-  await Promise.all((accounts || []).filter((a) => a?.provider === 'meoo' && String(a.token || '').startsWith('meoo_ak_') && !a.meta?.meooProject?.apiKey)
-    .map(async (a) => {
-      try {
-        const { resolveMeooProjectAk } = await import('./meooClient.js');
-        a.meta = { ...(a.meta || {}), meooProject: await resolveMeooProjectAk(a.token) };
-      } catch { /* 懒解析兜底 */ }
-    }));
-
   // 按目标 10R 连接类型分组；无映射的产品（zcode/mirasim/catpaw 等）记入跳过原因
   const groups = new Map();
   const unmapped = new Map();
@@ -209,7 +205,14 @@ export async function syncAccountsTo10r({ endpoint, key, adminPassword, accounts
     if (!groups.has(target)) groups.set(target, []);
     groups.get(target).push(a);
   }
-  if (!groups.size) throw new Error('没有可同步的账号（qoder / WorkBuddy / MiniMax / Loomy / Trae / DuMate / 灵犀 / Meoo 系列）；zcode 待反代就绪后支持');
+  // rotating rt 的组剥离 refreshToken（拷贝剥离，不动原账号行——buildExportPayload
+  // 还服务于手动导出，全量备份不能被同步策略污染）
+  for (const [target, list] of groups) {
+    if (ROTATING_RT_SYNC_PROVIDERS.has(target)) {
+      groups.set(target, list.map((a) => ({ ...a, refreshToken: null })));
+    }
+  }
+  if (!groups.size) throw new Error('没有可同步的账号（qoder / 千问办公 / WorkBuddy / MiniMax / Loomy / Trae / DuMate / 灵犀 / Croli 系列）；zcode 待反代就绪后支持');
 
   let channel = 'apikey';
   let cookie = null;
@@ -259,4 +262,79 @@ export async function syncAccountsTo10r({ endpoint, key, adminPassword, accounts
     + (parts.join('，') || '无变化')
     + (failed.length ? `；${failed.map((r) => r.provider + '：' + (r.error || r.status)).join('；')}` : '');
   return { channel, results, summary };
+}
+
+/* ───────────── croli access 自动重推（rotating rt 的同步维护，见映射表 meoo 注释） ─────────────
+ *
+ * croli 同步只推 accessToken（ROTATING_RT_SYNC_PROVIDERS），刷新权收敛在 CD；而 CD 的
+ * croli token 快照跟着官方客户端 sidecar 的 rt 轮换走（auth.json 直读）——access 随时
+ * 会换新。10R 端拿着旧 access 到期即断，所以要在这里持续维护：比对上次推过的值，
+ * 变了就自动重推一遍（syncAccountsTo10r 幂等，10R 按 uid 原位更新）。
+ *
+ * 基准值存内存：重启丢一次记录 → 首轮多推一遍，10R 端原位更新同 token，无害。
+ * 推送无论成败都记录当前值——失败（10R 不可达等）时避免每个周期对同一目标反复重试；
+ * 官方 sidecar 再轮换出新 token 时自然触发下一轮。
+ */
+
+const CROLI_RESYNC_INTERVAL_MS = 30 * 60_000;
+let lastCroliPushedToken = null;
+let croliResyncTimerHandle = null;
+let croliResyncRunning = false;
+
+/**
+ * 单轮 croli 重推检查。@param {object} tenrouterConfig 10Router 配置（loadConfig() 的值）。
+ * @param {object} [opts] 测试注入：{ account } 直接指定要推的账号（生产走 croliLiveAccount 实时快照）。
+ * @returns {Promise<{pushed:boolean, reason:string}|null>} null = 未配置 / 渠道关闭 /
+ *   白名单排除 croli（无事发生不记录）；pushed=false 且 reason='token-unchanged' = 基准未变。
+ */
+export async function resyncCroliAccessToken(tenrouterConfig, { account } = {}) {
+  const c = tenrouterConfig;
+  if (!c?.endpoint || (!c.key && !c.adminPassword)) return null;
+  if (c.accountSync?.enabled === false) return null;
+  const allow = Array.isArray(c.accountSync?.providers) ? c.accountSync.providers : [];
+  if (allow.length && !allow.includes('croli')) return null;
+
+  let live = account || null;
+  if (!live) {
+    try {
+      live = await croliLiveAccount();
+    } catch {
+      return { pushed: false, reason: 'no-live-account' };
+    }
+  }
+  if (!live?.token) return { pushed: false, reason: 'no-live-account' };
+  if (live.token === lastCroliPushedToken) return { pushed: false, reason: 'token-unchanged' };
+
+  const tokenAtAttempt = live.token;
+  try {
+    const r = await syncAccountsTo10r({ endpoint: c.endpoint, key: c.key, adminPassword: c.adminPassword, accounts: [live] });
+    logger.info('TENROUTER_SYNC', 'croli access 已重推:{summary}', { summary: r.summary });
+    lastCroliPushedToken = tokenAtAttempt;
+    return { pushed: true, reason: 'ok', summary: r.summary };
+  } catch (e) {
+    logger.warn('TENROUTER_SYNC', 'croli access 重推失败（下轮 token 再变时重试）:{err}', { err: e?.message || e });
+    // 失败也记录尝试值：同一 token 不反复轰 10R；官方轮换出新值会自动再来
+    lastCroliPushedToken = tokenAtAttempt;
+    return { pushed: false, reason: 'push-failed', error: e?.message || String(e) };
+  }
+}
+
+/** croli access 重推轮询（30 分钟一轮）。@param {() => object} getConfig 10Router 配置读取器。 */
+export function startCroliResyncWatch(getConfig) {
+  if (croliResyncTimerHandle) return;
+  const tick = async () => {
+    if (croliResyncRunning) return;
+    croliResyncRunning = true;
+    try {
+      await resyncCroliAccessToken(getConfig?.());
+    } catch (e) {
+      logger.warn('TENROUTER_SYNC', 'croli 重推轮异常:{err}', { err: e?.message || e });
+    } finally {
+      croliResyncRunning = false;
+    }
+  };
+  croliResyncTimerHandle = setInterval(tick, CROLI_RESYNC_INTERVAL_MS);
+  croliResyncTimerHandle.unref?.();
+  setTimeout(tick, 60_000).unref?.();   // 启动 1 分钟后先跑一轮，把重启丢失的记录补上
+  logger.info('TENROUTER_SYNC', 'croli access 自动重推已启动（每 30 分钟比对一次）');
 }
