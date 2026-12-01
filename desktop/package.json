@@ -1,15 +1,16 @@
 {
   "name": "creditdaddy-desktop",
   "productName": "CreditDaddy",
-  "version": "1.8.3",
+  "version": "1.8.6",
   "description": "CreditDaddy desktop shell - Qoder / WorkBuddy / ZCode / mirasim / 妙手 / Trae / MiniMax / ModelScope / 豆包 Doubao / 讯飞 Loomy / DuMate 百度搭子 / WPS 灵犀 / Meoo 秒悟多账号管理与每日积分自动签到",
   "main": "main.js",
   "author": "techysy",
   "license": "AGPL-3.0-only",
   "scripts": {
     "clean:dist": "node ../scripts/clean-dist.js",
-    "dist": "node ../scripts/clean-dist.js && electron-builder --win --x64",
-    "dist:mac": "node ../scripts/clean-dist.js && electron-builder --mac"
+    "stage": "node ../scripts/stage-bundle.js desktop",
+    "dist": "node ../scripts/clean-dist.js && node ../scripts/stage-bundle.js desktop && electron-builder --win --x64",
+    "dist:mac": "node ../scripts/clean-dist.js && node ../scripts/stage-bundle.js desktop && electron-builder --mac"
   },
   "devDependencies": {
     "electron": "^37.2.0",

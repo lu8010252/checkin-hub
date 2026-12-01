@@ -18,6 +18,9 @@ const zc = await import('../src/zcrypto.js');
 const zclient = await import('../src/zcodeClient.js');
 const gw = await import('../src/zcodeGateway.js');
 zclient._resetAppVersionCache('3.14.0');
+// plan 版本指纹：测试一律走「探不到 → 不发版本头」路径（绝不真跑 PowerShell 探测）
+zclient._setPlanVersionProbeForTests(async () => '');
+zclient._resetPlanVersionCache(null);
 
 const secret = zc.defaultSecret(os.homedir());
 const encForStore = (plain) => zc.encryptWithSecret(plain, secret);
@@ -579,4 +582,75 @@ test('接口使用中：真实补全成功后进窗口；同号重复服役去�
   assert.equal(res2.status, 200, res2.body);
   const st = await gw.gatewayStatus();
   assert.deepEqual(st.stats.recentAccounts, ['服役号']);
+});
+
+// ── 版本指纹（2026-11-28 实测：三段被软拒/硬拒，四段或不发头才出真流）──
+
+test('版本指纹：探到四段 build 版本 → UA 与 X-ZCode-App-Version 同步带上', async () => {
+  await resetState();
+  zauto.setZcodeCaptchaProvider(null);
+  // 平台无关写法：plan 版本经缓存钉值（候选/探测机制已由 zcode-plan-version.test.js 覆盖）。
+  // 这里不能钉 process.platform——defaultSecret 的回退密钥含平台字段，钉了 win32 之后
+  // 种子账号（文件加载时的平台算的密钥）会在网关侧解不开，误报「没有可用的 ZCode 账号」。
+  zclient._resetPlanVersionCache('4.0.0.10870');
+  try {
+    await seedAccount('a1', '账号一');
+    upstreamQueue.push({ status: 200, sse: true, body: sseBody() });
+    const res = captureRes();
+    await gw.handleGateway(fakeReq('POST', '{}'), res);
+    assert.equal(res.status, 200, res.body);
+    const plan = fetchCalls.find((c) => String(c.url).includes('zcode-plan/anthropic'));
+    assert.ok(plan, '应发出补全请求');
+    assert.equal(plan.headers['X-ZCode-App-Version'], '4.0.0.10870');
+    assert.equal(plan.headers['User-Agent'], 'ZCode/4.0.0.10870 ai-sdk/anthropic/3.0.81');
+  } finally {
+    // 回到文件头的「探不到」态（cache 钉 null + 空读器，绝不真跑 PowerShell）
+    zclient._setPlanVersionProbeForTests(async () => '');
+    zclient._resetPlanVersionCache(null);
+  }
+});
+
+test('版本指纹：探不到 → 不发 X-ZCode-App-Version，UA 用客户端内置兜底 ZCode/unknown', async () => {
+  await resetState();
+  zauto.setZcodeCaptchaProvider(null);
+  zclient._resetPlanVersionCache(null); // 文件头已注入空探测读器，这里钉死「探不到 → null」态
+  await seedAccount('a1', '账号一');
+  upstreamQueue.push({ status: 200, sse: true, body: sseBody() });
+  const res = captureRes();
+  await gw.handleGateway(fakeReq('POST', '{}'), res);
+  assert.equal(res.status, 200, res.body);
+  const plan = fetchCalls.find((c) => String(c.url).includes('zcode-plan/anthropic'));
+  assert.ok(!('X-ZCode-App-Version' in plan.headers), '探不到版本时绝不能发明一个三段值');
+  assert.equal(plan.headers['User-Agent'], 'ZCode/unknown ai-sdk/anthropic/3.0.81');
+});
+
+test('200 空信封软拒（三段时代形态）→ 不转发假成功，短冷却换号重试真流', async () => {
+  await resetState();
+  zauto.setZcodeCaptchaProvider(null);
+  await seedAccount('a1', '账号一');
+  await seedAccount('a2', '账号二');
+  // 账号一拿到 200 + {"code":0,"msg":"","logid":...}（上游对过期版本指纹的软拒）
+  upstreamQueue.push({ status: 200, body: '{"code":0,"msg":"","logid":"202611280641225a347fa82ad1f1d01b3a"}' });
+  // 账号二真流
+  upstreamQueue.push({ status: 200, sse: true, body: sseBody() });
+  const res = captureRes();
+  await gw.handleGateway(fakeReq('POST', '{}'), res);
+  assert.equal(res.status, 200, '换号后应成功：' + res.body);
+  assert.match(res.body, /message_start/, '转发的必须是真流，不是 64 字节空信封');
+  const st = await gw.gatewayStatus();
+  assert.ok(st.coolingDetail.some((c) => c.name === '账号一'), '软拒号应短冷却（不是拉黑，版本换对后还能用）');
+  assert.equal(st.dead.length, 0, '空信封不得误判为 JWT 失效拉黑');
+});
+
+test('非流式真 Message（有 content/type）仍原样转发，不误伤进软拒分支', async () => {
+  await resetState();
+  zauto.setZcodeCaptchaProvider(null);
+  await seedAccount('a1', '账号一');
+  upstreamQueue.push({ status: 200, body: JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'PONG' }], stop_reason: 'end_turn' }) });
+  const res = captureRes();
+  await gw.handleGateway(fakeReq('POST', '{}'), res);
+  assert.equal(res.status, 200);
+  assert.match(res.body, /PONG/);
+  const st = await gw.gatewayStatus();
+  assert.equal(st.coolingDetail.length, 0, '真 Message 不算软拒');
 });

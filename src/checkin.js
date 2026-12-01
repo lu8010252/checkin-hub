@@ -7,7 +7,7 @@ import { loadAccounts, loadSettings, loadState, withAccounts, withState } from '
 import { productImpl } from './providers.js';
 import { productOf, PROVIDER_LABEL } from './constants.js';
 import { loadConfig as loadTenrouterConfig, startUsageSyncScheduler } from './tenrouter.js';
-import { startCroliResyncWatch } from './tenrouterAccounts.js';
+import { startAutoclawResyncWatch } from './tenrouterAccounts.js';
 import { refreshContext } from './accounts.js';
 import { zcodeAutoClaim } from './zcodeAutoClaim.js';
 import { traePrimaryIds } from './traeClient.js';
@@ -19,6 +19,7 @@ import {
   warmZcodeAppVersion,
 } from './zcodeClient.js';
 import { warmWorkbuddyClientPath } from './workbuddyLocal.js';
+import { warmClientDirs } from './clientDirs.js';
 import { logger } from './logger.js';
 import { notifyCheckinResult } from './notify.js';
 import { t as tr } from './i18n.js';
@@ -37,8 +38,9 @@ const ZCODE_FIRST_DELAY_MS = 2 * 60 * 1000;
 // 各产品「业务日」刷新时点（UTC+8）：Qoder 每日 10:00 放出/重置领取资格，其余产品按 00:00。
 // 签到日 = 对应时点起的日历日：dayKey(now, provider) = (now + (8 - 刷新小时)h) 的 UTC 日期
 const DAY_REFRESH_HOUR_UTC8 = { qoder: 10, 'qoder-cn': 10 };
-// 领取日志的积分单位：默认 Credits（Qoder/WorkBuddy 系），网页会话线各自带单位
-const CHECKIN_UNIT = { lingxi: '灵点', doubao: '额度', meoo: '秒悟积分', dumate: '积分', croli: '积分' };
+// 领取日志的积分单位：默认 Credits（Qoder/WorkBuddy 系），账号会话线各自带单位
+// （按 provider 取值，双线要各登记一次）
+const CHECKIN_UNIT = { lingxi: '灵点', doubao: '额度', meoo: '秒悟积分', dumate: '积分', quwork: '积分', autoclaw: '积分', 'autoclaw-cn': '积分' };
 
 let timerHandle = null;
 let zcodeTimerHandle = null;
@@ -393,6 +395,10 @@ async function runTickInner(opts) {
         message: outcome.error || outcome.message || null,
         amount: outcome.claimedAmount || 0,
         ...(outcome.streakDays !== undefined ? { streakDays: outcome.streakDays + (outcome.status === 'checked-in' ? 1 : 0) } : {}),
+        // 豆包风控（710010702）要落盘：toast 四秒就没了，用户回头再看卡片时必须还能知道
+        // 「是官方临时风控、手动点也点不动、别反复试」，否则会误判成 CD 坏了继续猛点
+        // （2026-11-28 用户反馈）。面板据这两个字段改徽章措辞并把长文案摊在卡片上。
+        ...(outcome.riskBlocked ? { riskBlocked: true, riskBrief: outcome.riskBrief || null } : {}),
         at: new Date().toISOString(),
       };
 
@@ -493,12 +499,18 @@ async function scheduleTick() {
 export async function startScheduler() {
   if (timerHandle) return;
   startUsageSyncScheduler();
-  startCroliResyncWatch(loadTenrouterConfig);
   startWebSessionWatch();
+  // AutoClaw 小号 access 自动重推（口径 (a)：rt 留 CD、10R 只拿 access，access 约 24h 过期
+  // 不重推就断供）。只读账号库、绝不打上游，所以不会替桌面客户端那条链做刷新。
+  startAutoclawResyncWatch(loadTenrouterConfig);
   warmZcodeAppVersion();
   // WorkBuddy 自定义安装路径发现（issue #46）：注册表 / 进程探测要起子进程，
   // 只能在这里异步预热一次；detectWorkbuddy 本身保持同步零子进程（1.6.6 白屏教训）。
   warmWorkbuddyClientPath().catch(() => {});
+  // 自定义客户端安装目录（2026-11-30 通用机制）：settings.json 里的用户手填目录灌进
+  // 进程内缓存——各线 detect*/candidateClientPath 是同步的（30s 状态轮询不能 await），
+  // 只吃缓存；面板保存走 PUT 即时刷新，这里管重启后的恢复。
+  warmClientDirs().catch(() => {});
   if (await autoCheckinEnabled()) {
     scheduleTick();
     setTimeout(() => {
@@ -529,8 +541,8 @@ export function stopScheduler() {
 }
 
 
-// ── Qoder 网页会话保活监视（10R 联调反馈：三账号 cookie 齐过期才在 10R 卡面发现）──
-// 网页会话 cookie 无法离线续期（必须真浏览器登录），但可以**提前发现**：每日用已存
+// ── Qoder 账号会话保活监视（10R 联调反馈：三账号 cookie 齐过期才在 10R 卡面发现）──
+// 账号会话 cookie 无法离线续期（必须真浏览器登录），但可以**提前发现**：每日用已存
 // cookie 真探测一次（probeWebSession），失效落 meta.qoderWebDead——面板徽章从
 // 「7 天陈旧」升级成「已失效」红色态，导出提示同步点名，不再等 10R 卡面亮红。
 let wsWatchTimer = null;
@@ -563,7 +575,7 @@ export async function runWebSessionWatchTick() {
         else delete hit.meta.qoderWebDead;
         hit.updatedAt = new Date().toISOString();
       });
-      if (dead) logger.warn('WEBSession', '{name} 网页会话已失效（探测接口拒绝）——请重新「浏览器登录」补 cookie', { name: a.name || a.id });
+      if (dead) logger.warn('WEBSession', '{name} 账号会话已失效（探测接口拒绝）——请重新「浏览器登录」补 cookie', { name: a.name || a.id });
     }
   }
 }
@@ -571,7 +583,7 @@ export async function runWebSessionWatchTick() {
 export function startWebSessionWatch() {
   if (wsWatchTimer) return;
   const tick = () => runWebSessionWatchTick().catch((e) =>
-    logger.warn('WEBSession', '网页会话保活监视失败:{err}', { err: e?.message || e }));
+    logger.warn('WEBSession', '账号会话保活监视失败:{err}', { err: e?.message || e }));
   setTimeout(tick, 45 * 1000).unref?.();   // 启动 45 秒后先跑一轮首检
   wsWatchTimer = setInterval(tick, WS_WATCH_INTERVAL_MS);
   wsWatchTimer.unref?.();

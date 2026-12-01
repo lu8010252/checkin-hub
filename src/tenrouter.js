@@ -40,7 +40,34 @@ const DEFAULT_CONFIG = {
 };
 // v1.0.0 及更早保存的来源全集；版本迁移只补「此后新增」的来源，不复活用户手动关掉的
 const LEGACY_SOURCES = ['zcode', 'opencode', 'mirasim', 'mimo', 'catpaw'];
-const SOURCES_VERSION = 4;   // 4: 新增 Croli IDE 逐轮账本来源（croli）；旧配置 sources 快照按 version 自动补新来源（妙手教训）
+const SOURCES_VERSION = 6;   // 6: 新增 AutoClaw 2.x 本机用量日志来源（autoclaw）；旧配置按 version 自动补新来源
+
+// accountSync.providers 渠道版本迁移（同 sync.sources 的妙手教训口径）：老配置的
+// providers 是保存时的勾选快照，会静默挡掉此后上线的新渠道——2026-11-23 实锤：
+// qwenwork 双线上线次日 0 连接（额度卡不受影响，走 quotaPushDisabledProviders，所以
+// 「只有额度卡」）。表只进不退：savedVersion 低于行版本时并入缺失渠道，同时写回
+// providersVersion——用户此后手动取消勾选的渠道不再被复活。
+const ACCOUNT_SYNC_CURRENT_VERSION = 4;
+const ACCOUNT_SYNC_MIGRATIONS = [
+  // 1: qwenwork 双线接入 10R 连接同步（2026-11-22）；当时同批并入的 croli 已随
+  //    产品线下架移出本行（2026-11-28）——老配置里已写进 providers 的 'croli' 留着无害：
+  //    它只是白名单，映射表里已没有 croli，同步时天然被跳过，不清理是为了不越权改动
+  //    用户存过的勾选快照。
+  { version: 1, providers: ['qwenwork', 'qwenwork-cn'] },
+  // 2: AutoClaw 双线接入连接同步（2026-11-26 口径 (a)）——只有 CD 短信登录的小号推得出去，
+  // 本机收割号在同步侧硬挡（canSyncAutoclawAccount）。老配置里本就没有这两行（当初整体摘除，
+  // 用户不可能手动取消过勾选），所以补进来不会复活用户明确关掉的渠道。
+  { version: 2, providers: ['autoclaw', 'autoclaw-cn'] },
+  // 3: QuWork 接入连接同步（2026-11-27 定版，1.8.5 正式版）。同步账号走的是这份白名单，
+  // 老配置的非空勾选快照会把新渠道静默滤掉（qwenwork 0 连接同款）。当初 QuWork 渠道卡
+  // 未向用户开放过勾选，所以补进来不会复活用户明确关掉的渠道。
+  { version: 3, providers: ['quwork'] },
+  // 4: 1.8.5-test.2（2026-11-27）AutoClaw 用量来源上线。本行**只抬版本占位、不带新渠道**——
+  //    autoclaw 双线在 v2 就已并入、quwork 在 v3 并入，停在 v2/v3 的配置各自缺的东西由
+  //    对应迁移行补齐，这里没有需要补的渠道。抬版本的目的是让「已到当前版本就不再动」
+  //    这条不复活规则从 v3 起生效：老配置一次迁移即写回 4，此后用户手动取消的渠道不再被
+  //    后续迁移复活（v2 的教训：autoclaw 映射行曾被合并吞掉，配置快照反而挡住补回来的线）。
+];
 
 export function loadConfig() {
   try {
@@ -66,6 +93,19 @@ function normalizeLoaded(c) {
   const sync = { ...DEFAULT_CONFIG.sync, ...(c.sync || {}) };
   const quotaPush = { ...DEFAULT_CONFIG.quotaPush, ...(c.quotaPush || {}) };
   const accountSync = { ...DEFAULT_CONFIG.accountSync, ...(c.accountSync || {}) };
+  // 渠道清单版本迁移：白名单非空（用户做过显式勾选）且缺新渠道时并入，把 providersVersion
+  // 顶到当前版本。providers 空数组 = 「全部候选渠道」（未做过勾选的老配置）天然包含新渠道，
+  // 无需迁移。
+  const savedAcVersion = Number(c.accountSync?.providersVersion) || 0;
+  if (savedAcVersion < ACCOUNT_SYNC_CURRENT_VERSION && Array.isArray(accountSync.providers) && accountSync.providers.length) {
+    for (const m of ACCOUNT_SYNC_MIGRATIONS) {
+      if (m.version > savedAcVersion) {
+        for (const p of m.providers) if (!accountSync.providers.includes(p)) accountSync.providers.push(p);
+      }
+    }
+    accountSync.providersVersion = ACCOUNT_SYNC_CURRENT_VERSION;
+    logger.info('TENROUTER', '账号同步渠道清单已迁移到 v' + ACCOUNT_SYNC_CURRENT_VERSION + '（并入新增渠道）');
+  }
   // 旧配置里的 sources 是保存时的快照，会盖掉新增来源（妙手因此被静默关掉）；
   // 只把此后新增的来源默认并入，用户手动关掉的保持关闭。
   const savedVersion = Number(c.sync?.sourcesVersion) || 1;
@@ -272,6 +312,9 @@ async function doSync({ dryRun, trigger }) {
   if (!isConfigured(c)) throw Object.assign(new Error('尚未配置 10Router 地址与 key'), { code: 'NOT_CONFIGURED' });
   const results = [];
   for (const id of c.sync.sources) {
+    // 已下架来源（老配置快照里可能残留 croli）直接跳过：不在 SOURCES 全集内就没有采集器，
+    // 硬走 collectSource 只会得到一行 absent 噪声并占掉结果位
+    if (!SOURCES.includes(id)) continue;
     const label = SOURCE_LABEL[id];
     try {
       const { entries, notes, files, nextSentTotals } = await collectSource(id, {

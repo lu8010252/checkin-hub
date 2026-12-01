@@ -43,10 +43,32 @@ let daemonInfo = { version: app.getVersion(), dataDir: '', homepage: DEFAULT_HOM
 let updateState = { available: null, downloaded: null, fallback: null };
 // available/downloaded: electron-updater 发现/已下载的版本号；fallback: { version, asset, installerPath? }
 // GitHub API 直查到的新版本（release 缺 latest.yml 导致 electron-updater 404 时的兜底通道）
+let updateSilentDownload = true;   // 后台静默下载更新开关（面板「设置→通用」；默认开=现状：检测到新版本后台静默下载，退出时安装）
 
 const serverRoot = app.isPackaged
   ? path.join(process.resourcesPath, 'creditdaddy')
   : path.join(__dirname, '..');
+
+// 服务端模块加载器（模块级）：boot() 与各 IPC 处理器共用同一份，指向 serverRoot 下同一批
+// 文件。此前 boot() 里那份是局部 const，registerAuthWindowIpc 看不到它——1.8.5-test.2 实测
+// open-autoclaw-client 一点就弹「load is not defined」（该处理器要动态加载 autoclawLocal.js
+// 复用服务端的 2.x 安装探测）。
+const loadServerModule = (rel) => import(pathToFileURL(path.join(serverRoot, rel)).href);
+
+/** 自定义安装目录（2026-11-30 通用机制）：某产品线（可选变体名单）在用户手填目录里
+ *  已存在的 exe/bundle 候选。经 loadServerModule 与 daemon 共用同一份 clientDirs.js
+ *  （壳与 daemon 同进程、同模块实例，缓存由 PUT /api/settings 即时刷新）。
+ *  返回过滤过存在性的数组（可能为空 = 未配置或目录里没这个 exe，调用方回落内置候选）。
+ *  模块级定义：open-*-client 处理器都在 registerAuthWindowIpc 内，跨函数可见（load 事故纪律）。 */
+async function customClientCands(product, names) {
+  try {
+    const mod = await loadServerModule('src/clientDirs.js');
+    const cands = (names && names.length)
+      ? mod.customVariantExes(product, names)
+      : mod.customExeCandidates(product);
+    return cands.filter((p) => { try { return fs.existsSync(p); } catch { return false; } });
+  } catch { return []; }
+}
 
 // 开发模式使用独立的 userData，避免与已安装版本争抢单实例锁
 if (!app.isPackaged) app.setPath('userData', path.join(app.getPath('appData'), 'CreditDaddy-dev'));
@@ -68,7 +90,7 @@ async function boot() {
   app.setAppUserModelId('cn.techysy.creditdaddy');
   Menu.setApplicationMenu(null);
   registerAuthWindowIpc();
-  const load = (rel) => import(pathToFileURL(path.join(serverRoot, rel)).href);
+  const load = loadServerModule;
   // 先装 i18n 与 locale(daemon 起来前的错误框/首屏托盘也用得上):与 daemon 同模块实例
   try {
     I18N = await load('src/i18n.js');
@@ -174,8 +196,10 @@ async function boot() {
 }
 
 /**
- * 自动更新：启动 30 秒后和每 6 小时查一次 GitHub Releases，后台静默下载，
- * 退出时自动安装（autoInstallOnAppQuit）；托盘菜单可手动检查 / 立即重启更新。
+ * 自动更新：启动 30 秒后和每 6 小时查一次 GitHub Releases；
+ * 「后台静默下载最新版本」开关（面板设置→通用）开着时后台静默下载、退出时自动安装
+ * （autoInstallOnAppQuit）；关掉时仍检测新版本，但只在面板/托盘/更新窗提示，
+ * 用户在更新窗点「下载并安装」才真正下载。托盘菜单可手动检查 / 立即重启更新。
  * 主通道是 electron-updater（依赖 release 资产里的 latest.yml，v1.0.0 起的 release 忘传就会 404），
  * 失败时转 GitHub API 直查兜底（fetchLatestReleaseFromGitHub）。
  * Portable 版和开发模式没有自更新能力，直接跳过。
@@ -185,12 +209,26 @@ function setupAutoUpdate() {
   if (process.platform !== 'win32') return;          // macOS 构建未签名，Squirrel 装不上，先只做 Win 自更新
   if (process.env.PORTABLE_EXECUTABLE_DIR) return;   // portable 解压自包含，覆盖式更新会丢用户数据
   if (autoUpdater) {
-    autoUpdater.autoDownload = true;
     autoUpdater.autoInstallOnAppQuit = true;
-    autoUpdater.on('update-available', (info) => {
+    autoUpdater.on('update-available', async (info) => {
       // 电子更新器自己会挡降级，但挡不住「registry 与本地相同」的边缘态；双保险再比一次
       if (!isNewerVersion(info.version, app.getVersion())) return;
-      updateState.available = info.version; refreshTrayMenu(); pushUpdateUi({ phase: 'available', version: info.version, via: 'updater' });
+      // 开关在每次检查前实时读盘：面板改完下一轮检查即生效，无需重启壳。
+      // 关=仍检测但不动手下载；主通道的下载改由用户在更新窗点「下载并安装」显式触发。
+      updateSilentDownload = await readUpdateSilentSetting();
+      updateState.available = info.version; refreshTrayMenu();
+      pushUpdateUi({ phase: 'available', version: info.version, via: 'updater', silentDownload: updateSilentDownload });
+      if (!updateSilentDownload) {
+        try {
+          const n = new Notification({
+            title: Tt('CreditDaddy 有新版本'),
+            body: Tt('v{v} 已发布，可随时到托盘菜单「检查更新…」下载安装。', { v: info.version }),
+            silent: true,
+          });
+          n.on('click', () => openUpdateUi());
+          n.show();
+        } catch {}
+      }
     });
     autoUpdater.on('update-not-available', () => { updateState.available = null; refreshTrayMenu(); });
     autoUpdater.on('update-downloaded', (info) => {
@@ -210,7 +248,14 @@ function setupAutoUpdate() {
     });
     autoUpdater.on('error', () => {});   // 更新失败不影响主流程，托盘手动检查时会给出具体报错
   }
-  const check = () => {
+  const check = async () => {
+    // 每次检查前实时读开关：electron-updater 的 autoDownload 是检查时生效的状态位，
+    // 改完设置下一轮检查自动跟随，不用重启
+    try {
+      const silent = await readUpdateSilentSetting();
+      updateSilentDownload = silent;
+      if (autoUpdater) autoUpdater.autoDownload = silent;
+    } catch { /* 读不到按现状（true）走 */ }
     const p = autoUpdater
       ? autoUpdater.checkForUpdates().catch(() => checkFallbackSilently())
       : checkFallbackSilently();
@@ -218,6 +263,17 @@ function setupAutoUpdate() {
   };
   setTimeout(check, 30_000).unref?.();
   setInterval(check, 6 * 60 * 60 * 1000).unref?.();
+}
+
+/** 读面板设置里的「后台静默下载最新版本」开关（settings.json 的 updateSilentDownload）。
+ *  经 loadServerModule 走 daemon 同款 store.js——壳与 daemon 同进程，读的是同一份文件。
+ *  任何读不到/读坏的场景一律按 true（现状）回退：桌面壳更新行为不能因设置文件异常摆烂。 */
+async function readUpdateSilentSetting() {
+  try {
+    const store = await loadServerModule('src/store.js');
+    const s = await store.loadSettings();
+    return s.updateSilentDownload !== false;
+  } catch { return true; }
 }
 
 /** 版本号比较：semver 口径（预发布 < 正式版），实现在 src/buildInfo.js 可测——
@@ -368,6 +424,8 @@ function trayUpdateLabel() {
     if (updateState.fallback.rebuild) return Tt('下载同版本新构建…');
     return Tt('下载并安装新版本 v{v}…', { v: updateState.fallback.version });
   }
+  // 静默下载关闭时主通道发现的新版本不再自动下载：托盘菜单直接给出下载入口措辞
+  if (updateState.available && !updateSilentDownload) return Tt('下载并安装新版本 v{v}…', { v: updateState.available });
   return Tt('检查更新…');
 }
 
@@ -381,6 +439,7 @@ const UPDATE_HTML = path.join(__dirname, 'update-window.html');
 const UPDATE_PRELOAD = path.join(__dirname, 'preload-update.js');
 let updateWin = null;
 let updateDlCtrl = null;   // 下载中的 AbortController（关窗 → abort，不留半截文件）
+let updaterProgressHooked = false;   // download-progress 监听只挂一次（重复挂会叠加推送）
 
 let updateUi = { phase: 'idle' };   // idle | checking | latest | available | downloading | downloaded | unsupported | error
 function updateUiSupported() {
@@ -421,12 +480,15 @@ async function checkUpdateInteractiveUi() {
   if (updateState.fallback) { publishFallbackState(); return; }
   try {
     if (!autoUpdater) throw new Error(Tt('electron-updater 不可用'));
+    // 交互检查同样先实时读开关：静默关时不自动下载（autoDownload=false），改由用户点主按钮
+    updateSilentDownload = await readUpdateSilentSetting();
+    if (autoUpdater) autoUpdater.autoDownload = updateSilentDownload;
     const result = await autoUpdater.checkForUpdates();
     const v = result && result.updateInfo && result.updateInfo.version;
     if (updateState.downloaded) pushUpdateUi({ phase: 'downloaded', version: updateState.downloaded, via: 'updater' });
     // 必须「严格更新」才算新版本：checkForUpdates 的 updateInfo 只是 registry 上现有的版本，
     // 本地版本比它新（如未发布的本地构建 1.3.3 vs 已发布 1.3.2）时 !== 会误报「发现新版本」
-    else if (v && isNewerVersion(v, app.getVersion())) pushUpdateUi({ phase: 'available', version: v, via: 'updater' });
+    else if (v && isNewerVersion(v, app.getVersion())) pushUpdateUi({ phase: 'available', version: v, via: 'updater', silentDownload: updateSilentDownload });
     else pushUpdateUi({ phase: 'latest' });
   } catch {
     try {
@@ -449,7 +511,7 @@ async function checkUpdateInteractiveUi() {
     }
   }
 }
-/** 弹窗主按钮动作：available(github)→下载；downloaded→安装并退出 */
+/** 弹窗主按钮动作：available(updater, 静默关)→downloadUpdate 显式下载；available(github)→下载；downloaded→安装并退出 */
 async function updateUiPrimary() {
   if (updateUi.phase === 'downloaded') {
     if (updateState.downloaded) { quitting = true; autoUpdater.quitAndInstall(false, true); return; }
@@ -491,6 +553,34 @@ async function updateUiPrimary() {
     } finally {
       if (updateDlCtrl === myCtrl) updateDlCtrl = null;
     }
+    return;
+  }
+  // 主通道（electron-updater）+ 静默下载关闭：用户点「下载并安装」才触发下载。
+  // electron-updater 的 downloadUpdate 走它自己的进度事件，照抄官方更新窗的 percent/bytes 映射；
+  // 下载完成落 updateState.downloaded，安装复用 quitAndInstall 主路径
+  if (updateUi.phase === 'available' && updateUi.via === 'updater' && autoUpdater && updateSilentDownload === false) {
+    pushUpdateUi({ phase: 'downloading', version: updateUi.version, percent: null, mb: '0.0' });
+    try {
+      if (!updaterProgressHooked) {
+        updaterProgressHooked = true;
+        autoUpdater.on('download-progress', (prog) => {
+          if (updateUi.phase !== 'downloading' || updateUi.via !== 'updater') return;
+          pushUpdateUi({
+            phase: 'downloading', version: updateUi.version, via: 'updater',
+            percent: prog && Number.isFinite(prog.percent) ? Math.round(prog.percent) : null,
+            mb: ((prog && prog.transferred) || 0) / 1048576,
+          });
+        });
+      }
+      const item = await autoUpdater.downloadUpdate();
+      const ver = (item && item.version) || updateUi.version || updateState.available || '';
+      updateState.available = null;
+      updateState.downloaded = ver;
+      refreshTrayMenu();
+      pushUpdateUi({ phase: 'downloaded', version: ver, via: 'updater' });
+    } catch (e) {
+      pushUpdateUi({ phase: 'error', error: String((e && e.message) || e) });
+    }
   }
 }
 /** 更新窗文案（静态部分一次性下发；带参数的正文在页面上做占位符替换） */
@@ -503,6 +593,7 @@ function updateWindowStrings() {
     latestBody: Tt('当前 v{current} 已是最新版本。'),
     availableTitle: Tt('发现新版本'),
     availableBody: Tt('新版本 v{version}（当前 v{current}）可以下载安装。'),
+    availableManualBody: Tt('新版本 v{version}（当前 v{current}）已发现。已关闭后台自动下载，点下方「下载并安装」开始更新。'),
     rebuildTitle: Tt('发现同版本新构建'),
     rebuildBody: Tt('检测到 v{version} 的新构建，可能包含修复，可直接下载安装。'),
     downloadingTitle: Tt('正在下载更新'),
@@ -757,8 +848,13 @@ function zcodePlanCompletion({ captchaCfg, jwt, rawBody, headers = {} }) {
  *    一槽，各自分区互不可见），换号 = 选另一个槽开窗，不再来回清除登录态。落盘位置与
  *    账号库同在用户数据目录（本机自有凭据，同一份 0600 纪律），面板「会话池」可随时抹掉
  *    单个槽。Qoder 专属线不用它。
+ *
+ * browse = true（2026-11-28）：「仅查看页面」形态（邀请/活动页等）——不开收割器、
+ * 窗标题不带「登录」、深链导航交给系统协议处理器而不是伪装成授权完成。persistKey 照旧
+ * 可带（面板浏览入口固定不带），关窗即清的纪律不变。登录链路（browse 缺省 false）
+ * 行为一字不动。
  */
-async function openIncognitoWindow(url, { persistKey } = {}) {
+async function openIncognitoWindow(url, { persistKey, browse = false } = {}) {
   const partition = persistKey ? 'persist:' + persistKey : 'incognito-' + crypto.randomUUID();
   const ses = session.fromPartition(partition);   // 无 persist: 前缀 → 内存态，进程退出即消失
   const isPersist = Boolean(persistKey);
@@ -777,11 +873,13 @@ async function openIncognitoWindow(url, { persistKey } = {}) {
     if (proxy) await ses.setProxy({ proxyRules: proxy, proxyBypassRules: '<local>' }).catch(() => {});
   }
   const authWin = new BrowserWindow({
-    width: 480,
-    height: 720,
+    // 登录窗按 OAuth 页形态取窄高；浏览窗看的是活动/落地页（含图片、表格），给常规网页尺寸
+    width: browse ? 1000 : 480,
+    height: browse ? 760 : 720,
     // 标题区分两种窗（用户可辨，不再靠猜）：持久窗复用已存登录态（可能直接进控制台）、
     // 无痕窗全新会话（必然是登录页）；槽 N≥2 追加「会话 N」——多槽并开时分辨谁的窗。
-    title: Tt(isPersist ? (cookieSlot > 1 ? '登录（会话 {n} · 复用）' : '登录（会话复用）') : '登录（无痕窗口）', { n: cookieSlot }),
+    // 浏览窗（browse）不是登录窗：标题写「页面」，别让人以为在里面登录能被收割。
+    title: browse ? Tt('页面（仅查看）') : Tt(isPersist ? (cookieSlot > 1 ? '登录（会话 {n} · 复用）' : '登录（会话复用）') : '登录（无痕窗口）', { n: cookieSlot }),
     icon: iconPath(),
     autoHideMenuBar: true,
     // 故意不设 parent：Windows 的 owner 级联（electron#26031/#12142）会在子窗销毁时连带
@@ -813,17 +911,32 @@ async function openIncognitoWindow(url, { persistKey } = {}) {
     });
   };
   authWin.setMenuBarVisibility(false);
-  attachContainerCapture(authWin.webContents);
+  // 浏览窗不挂凭据捕获器（密码保存询问/typed 启发式）——「仅查看页面」的语义包含
+  // 「在这里输的密码不会被存进 CreditDaddy」，登录窗才捕获。
+  if (!browse) attachContainerCapture(authWin.webContents);
+  // 浏览窗标题要钉住：Electron 默认让页面 document.title 覆盖构造期的 title，活动页一旦
+  // 设了自己的标题，「页面（仅查看）」就没了——用户又会以为是登录窗。登录窗行为不动。
+  if (browse) {
+    let hostPart = '';
+    try { hostPart = new URL(url).hostname; } catch { /* ignore */ }
+    const browseTitle = Tt('页面（仅查看）') + (hostPart ? ' · ' + hostPart : '');
+    authWin.on('page-title-updated', (e) => e.preventDefault());
+    authWin.setTitle(browseTitle);
+  }
   // river 等 WorkOS 站点：截获 authenticate 响应体里的 token（页面内存读不到）
-  attachAuthTokenSniffer(authWin.webContents, ses);
   // CrowLLM：15 分钟 JWT 只在 SPA 的 XHR Authorization 头里（无 Cookie、无 storage、
   // 无刷新端点）——拦 /api/user/* 请求头摘取，storage 同形键交 daemon。
-  attachCrowllmJwtSniffer(authWin.webContents, ses);
+  // 浏览窗同样跳过这两个嗅探器：「仅查看」= 该窗任何路径都不收割凭据。
+  if (!browse) {
+    attachAuthTokenSniffer(authWin.webContents, ses);
+    attachCrowllmJwtSniffer(authWin.webContents, ses);
+  }
   attachShellContextMenu(authWin);
   // 设备码流登录完成的最后一跳是 deep link（qwenwork-cn:// / qwenwork://，只有官方客户端
   // 的协议处理器才认）——授权窗导航过去只会渲染「无法打开页面」错误页，让人误以为登录
   // 失败（实际 nonce 早已在服务端绑定完成，面板侧 2s 轮询正在收尾）。拦下非 http(s)
-  // 导航，原地换成「授权已完成」提示页。
+  // 导航，原地换成「授权已完成」提示页。浏览窗例外：它不是授权流程，deep link 必须
+  // 交给系统协议处理器；失败时明确告诉用户「该链接将拉起客户端」，不能伪装授权成功。
   const authDonePage = () => {
     authWin.webContents.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(
       '<body style="font-family:system-ui,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f6f7f9">'
@@ -831,27 +944,76 @@ async function openIncognitoWindow(url, { persistKey } = {}) {
       + '<div style="font-size:15px;color:#333;margin-top:8px">' + Tt('授权已完成，回到 CreditDaddy 即可') + '</div>'
       + '<div style="font-size:12px;color:#999;margin-top:6px">' + Tt('本窗口可以关闭了') + '</div></div></body>'));
   };
+  const browseLinkPage = (navUrl, launched) => {
+    const safeUrl = String(navUrl || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    authWin.webContents.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(
+      '<body style="font-family:system-ui,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f6f7f9">'
+      + '<div style="text-align:center;max-width:380px;padding:24px"><div style="font-size:34px;color:#2563eb">↗</div>'
+      + '<div style="font-size:15px;color:#333;margin-top:8px">' + (launched ? Tt('该链接将拉起客户端') : Tt('该链接指向本地客户端程序，未在允许清单内，没有代为打开')) + '</div>'
+      + '<div style="font-size:12px;color:#777;margin-top:8px;word-break:break-all">' + safeUrl + '</div>'
+      + '<div style="font-size:12px;color:#999;margin-top:10px">' + Tt('本窗口可以关闭了') + '</div></div></body>'));
+  };
+  // 浏览窗允许代拉起的协议 = CD 已接入产品线的自有 deep link scheme。白名单外的非 http(s)
+  // 一律只提示不代开：网页不该借我们的容器窗启动任意系统协议处理器（Windows 上
+  // search-ms: / ms-msdt: 这类 scheme 有真实滥用先例），登录窗不受影响（那边一律走授权完成页）。
+  const BROWSE_SCHEMES = new Set(['autoclaw', 'qwenwork', 'qwenwork-cn', 'zcode', 'mimo', 'catpaw', 'mirasim', 'opencode']);
+  const browseOpenScheme = (target) => {
+    let scheme = '';
+    try { scheme = String(new URL(String(target || '')).protocol || '').replace(/:$/, '').toLowerCase(); } catch { return false; }
+    if (!scheme || !BROWSE_SCHEMES.has(scheme)) return false;
+    try { shell.openExternal(String(target)); return true; } catch { return false; }
+  };
   authWin.webContents.on('will-navigate', (e, navUrl) => {
     if (/^https?:/i.test(String(navUrl || ''))) return;
     e.preventDefault();
-    authDonePage();
+    if (browse) {
+      // 自定义协议（autoclaw:// / qwenwork:// 等）交系统协议处理器拉起客户端；
+      // data:/blob: 不是协议入口，别丢给 shell（Windows 会当成无效路径报错）
+      const launched = /^(data|blob):/i.test(String(navUrl || '')) ? false : browseOpenScheme(navUrl);
+      browseLinkPage(navUrl, launched);
+    } else {
+      authDonePage();
+    }
   });
   // 同一次登录里网站自己弹的窗口（如第三方账号选择、二次验证）复用同一隐私 session
+  // 浏览窗的非 http(s) 弹窗（autoclaw:// 这类 deep link 按钮常走 window.open）交系统
+  // 协议处理器——deny 掉等于按钮点了没反应，也不能显示「授权已完成」。
   authWin.webContents.setWindowOpenHandler(({ url: subUrl }) => {
     if (String(subUrl).toLowerCase().startsWith('https://')) {
       return { action: 'allow', overrideBrowserWindowOptions: { webPreferences: { session: ses, preload: CONTAINER_PRELOAD, contextIsolation: true, nodeIntegration: false, sandbox: true } } };
     }
+    if (browse && !/^(https?|data|blob):/i.test(String(subUrl || ''))) {
+      browseOpenScheme(subUrl);
+    }
     return { action: 'deny' };
   });
   authWin.webContents.on('did-create-window', (child) => {
-    attachContainerCapture(child.webContents);
+    if (!browse) attachContainerCapture(child.webContents);
     attachShellContextMenu(child);
     guardMainAfterClose(child);   // 站点自弹窗（如授权完成页）同样可能触发级联
+    // 浏览窗自弹窗（下载/跳转客户端按钮常走 target=_blank）同样按浏览语义处理：
+    // 非 http(s) 交给系统协议处理器，不显示「授权已完成」。
+    if (browse) {
+      child.webContents.on('will-navigate', (e, navUrl) => {
+        if (/^https?:/i.test(String(navUrl || ''))) return;
+        e.preventDefault();
+        if (!/^(data|blob):/i.test(String(navUrl || ''))) browseOpenScheme(navUrl);
+      });
+      child.webContents.setWindowOpenHandler(({ url: gUrl }) => (String(gUrl).toLowerCase().startsWith('https://')
+        ? { action: 'allow', overrideBrowserWindowOptions: { webPreferences: { session: ses, preload: CONTAINER_PRELOAD, contextIsolation: true, nodeIntegration: false, sandbox: true } } }
+        : { action: 'deny' }));
+    }
   });
   guardMainAfterClose(authWin);
   // 登录窗口按目标站点登记收割器(#23 通用 cookie 捕获;Qoder 维持专属通道)
   // （cookieSite 已在开窗前计算：捕获窗的出口代理也按它显式设置）
+  // 浏览窗（browse）不收割——「仅查看页面」承诺了在里面登录不会被收割进账号库；
+  // 但关窗即清存储照旧（无痕分区），误登录的会话也不落盘。
   authWin.on('closed', () => {
+    if (browse) {
+      if (!isPersist) ses.clearStorageData().catch(() => {});
+      return;
+    }
     // 清空前抢救会话 Cookie（httpOnly，页面脚本拿不到，只有 session API 能读）。
     // 必须先等收割完成再清存储——两者并发的话 clearStorageData 会抢先抹掉 Cookie，
     // 收割永远是空的（国际版「缺网页会话」长期修不好的根因）。
@@ -904,7 +1066,7 @@ async function harvestQoderWebSession(ses) {
     } catch (e) {
       note = '连接失败：' + (e?.cause?.code || e?.message || e);
     }
-    if (note) notify('Qoder', Tt('{kind} 网页会话收割上报失败：{note}', { kind: t.kind, note }));
+    if (note) notify('Qoder', Tt('{kind} 账号会话收割上报失败：{note}', { kind: t.kind, note }));
   }
   if (boundTotal > 0) {
     try { if (win && !win.isDestroyed()) win.webContents.send('qoder-web-session:bound', { bound: boundTotal }); } catch { /* ignore */ }
@@ -1637,6 +1799,7 @@ function attachShellContextMenu(target) {
 }
 
 function registerAuthWindowIpc() {
+  const load = loadServerModule;
   ipcMain.handle('app-restart', () => { restartApp(); return { ok: true }; });
   // 简要更新日志：优先在线拉 GitHub Releases（列表 API 的 body 即发布时从 CHANGELOG 提取的
   // 本版段落，主题行 + 板块标题俱在）——线上改文案免重装立刻可见；抓取失败（离线 / API
@@ -1772,7 +1935,11 @@ function registerAuthWindowIpc() {
     // 槽号语义由构造侧（面板只从 COOKIE_SITES.id 拼 key）保证；这里只拦越权字符。
     const persistKey = opts && typeof opts.persistKey === 'string' && /^cookie-site-[a-z0-9-]+-s[2-6]$|^cookie-site-[a-z0-9-]+$/.test(opts.persistKey)
       ? opts.persistKey : null;
-    try { await openIncognitoWindow(url, { persistKey }); return { ok: true }; }
+    // browse=true：「仅查看页面」（邀请/活动页）。与登录窗的三点区别——标题不写「登录」、
+    // 非 https 深链交系统协议处理器而不是伪装授权完成、不挂任何收割器/凭据捕获。
+    // 只认布尔真值（面板传字面量 true），别的形状一律按登录窗处理。
+    const browse = Boolean(opts && opts.browse === true);
+    try { await openIncognitoWindow(url, { persistKey, browse }); return { ok: true }; }
     catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
   });
   // 「清除已存会话」：抹掉某站点的持久登录分区存储（面板站点行入口；nodeIntegration 关闭，
@@ -1810,6 +1977,11 @@ function registerAuthWindowIpc() {
     try {
       const os = require('node:os');
       const fs = require('node:fs');
+      // 自定义安装目录优先（2026-11-30 通用机制）
+      for (const cand of await customClientCands('zcode')) {
+        const err = await shell.openPath(cand);
+        if (!err) return { ok: true };
+      }
       const exe = path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'ZCode', 'ZCode.exe');
       if (process.platform === 'win32' && fs.existsSync(exe)) {
         const err = await shell.openPath(exe);
@@ -1825,9 +1997,11 @@ function registerAuthWindowIpc() {
       const os = require('node:os');
       const fs = require('node:fs');
       const cand = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs', '@mirasimdesktop', 'Mirasim.exe');
-      if (process.platform === 'win32' && fs.existsSync(cand)) {
-        const err = await shell.openPath(cand);
-        if (!err) return { ok: true };
+      for (const c of [...await customClientCands('mirasim'), cand]) {
+        if (process.platform === 'win32' && fs.existsSync(c)) {
+          const err = await shell.openPath(c);
+          if (!err) return { ok: true };
+        }
       }
       return { ok: false, error: Tt('未找到 Mirasim 客户端可执行文件') };
     } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
@@ -1838,9 +2012,11 @@ function registerAuthWindowIpc() {
       const os = require('node:os');
       const fs = require('node:fs');
       const cand = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), '妙手', '妙手.exe');
-      if (process.platform === 'win32' && fs.existsSync(cand)) {
-        const err = await shell.openPath(cand);
-        if (!err) return { ok: true };
+      for (const c of [...await customClientCands('catpaw'), cand]) {
+        if (process.platform === 'win32' && fs.existsSync(c)) {
+          const err = await shell.openPath(c);
+          if (!err) return { ok: true };
+        }
       }
       return { ok: false, error: Tt('未找到妙手客户端可执行文件') };
     } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
@@ -1853,7 +2029,7 @@ function registerAuthWindowIpc() {
       const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
       const cand = path.join(local, 'Programs', 'Doubao', 'Doubao.exe');
       const cand2 = path.join(local, 'Doubao', 'Application', 'app', 'Doubao.exe');
-      for (const c of [cand, cand2]) {
+      for (const c of [...await customClientCands('doubao'), cand, cand2]) {
         if (process.platform === 'win32' && fs.existsSync(c)) {
           const err = await shell.openPath(c);
           if (!err) return { ok: true };
@@ -1871,8 +2047,8 @@ function registerAuthWindowIpc() {
       const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
       const cn = ['TRAE SOLO CN', 'Trae CN'], intl = ['TRAE SOLO', 'Trae'];
       const names = variant === 'cn' ? cn : variant === 'intl' ? intl : [...cn, ...intl];
-      for (const n of names) {
-        const cand = path.join(local, 'Programs', n, n + '.exe');
+      // 自定义安装目录优先（按本变体名单找，绝不跨变体命中）
+      for (const cand of [...await customClientCands('trae', names), ...names.map((n) => path.join(local, 'Programs', n, n + '.exe'))]) {
         if (process.platform === 'win32' && fs.existsSync(cand)) {
           const err = await shell.openPath(cand);
           if (!err) return { ok: true };
@@ -1893,6 +2069,8 @@ function registerAuthWindowIpc() {
       // 启动真实当前版本）；Programs 下的顶层 exe 是初装老版本（如 0.2.5），只作兜底。
       const base = provider === 'qoder-cn' ? 'Qoder CN' : 'Qoder';
       const cands = [
+        // 自定义安装目录（用户填含 exe 那级）优先；Launcher 形态在自定义目录里不猜
+        ...await customClientCands('qoder', [base]),
         path.join(local, base, base + ' Launcher', base + ' Launcher.exe'),
         path.join(local, 'Programs', base, base + '.exe'),
       ];
@@ -1926,7 +2104,13 @@ function registerAuthWindowIpc() {
         return (Number(bb) || 0) - (Number(ab) || 0);
       };
       const cands = [];
-      for (const root of [path.join(local, 'Programs', base), path.join(process.env.ProgramFiles || 'C:\\Program Files', base)]) {
+      // 自定义安装目录并进扫描根（版本子目录逻辑照走；填含 exe 那级或安装根皆可）
+      let customRoot = null;
+      try {
+        const mod = await loadServerModule('src/clientDirs.js');
+        customRoot = mod.customInstallDir('qwenwork');
+      } catch {}
+      for (const root of [customRoot, path.join(local, 'Programs', base), path.join(process.env.ProgramFiles || 'C:\\Program Files', base), customRoot && path.join(customRoot, base)].filter(Boolean)) {
         let vers = [];
         try {
           vers = fs.readdirSync(root, { withFileTypes: true })
@@ -1954,9 +2138,11 @@ function registerAuthWindowIpc() {
       const fs = require('node:fs');
       const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
       const cand = path.join(local, 'Programs', 'MiniMax Code', 'MiniMax Code.exe');
-      if (process.platform === 'win32' && fs.existsSync(cand)) {
-        const err = await shell.openPath(cand);
-        if (!err) return { ok: true };
+      for (const c of [...await customClientCands('minimax'), cand]) {
+        if (process.platform === 'win32' && fs.existsSync(c)) {
+          const err = await shell.openPath(c);
+          if (!err) return { ok: true };
+        }
       }
       return { ok: false, error: Tt('未找到 MiniMax Code 客户端可执行文件') };
     } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
@@ -1968,6 +2154,7 @@ function registerAuthWindowIpc() {
       const fs = require('node:fs');
       const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
       const cands = [
+        ...await customClientCands('loomy'),
         'C:\\Program Files\\Loomy\\Loomy.exe',
         'C:\\Program Files (x86)\\Loomy\\Loomy.exe',
         path.join(local, 'Programs', 'Loomy', 'Loomy.exe'),
@@ -1989,6 +2176,7 @@ function registerAuthWindowIpc() {
       const fs = require('node:fs');
       const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
       const cands = [
+        ...await customClientCands('dumate'),
         path.join(local, 'Programs', 'DuMate', 'DuMate.exe'),
         'C:\\Program Files\\DuMate\\DuMate.exe',
         'C:\\Program Files (x86)\\DuMate\\DuMate.exe',
@@ -2003,16 +2191,17 @@ function registerAuthWindowIpc() {
       return { ok: false, error: Tt('未找到 DuMate 客户端可执行文件') };
     } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
   });
-  // Croli 客户端拉起（安装目录 %LOCALAPPDATA%\Programs\Croli）
-  ipcMain.handle('open-croli-client', async () => {
+  // QuWork（人人租 QurWork）客户端拉起：安装目录 %LOCALAPPDATA%\Programs\QuWork（2026-11-26 真机实测）
+  ipcMain.handle('open-quwork-client', async () => {
     try {
       const os = require('node:os');
       const fs = require('node:fs');
       const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
       const cands = [
-        path.join(local, 'Programs', 'Croli', 'Croli.exe'),
-        'C:\\Program Files\\Croli\\Croli.exe',
-        'C:\\Program Files (x86)\\Croli\\Croli.exe',
+        ...await customClientCands('quwork'),
+        path.join(local, 'Programs', 'QuWork', 'QuWork.exe'),
+        'C:\\Program Files\\QuWork\\QuWork.exe',
+        'C:\\Program Files (x86)\\QuWork\\QuWork.exe',
       ];
       for (const cand of cands) {
         if (process.platform === 'win32' && fs.existsSync(cand)) {
@@ -2021,7 +2210,17 @@ function registerAuthWindowIpc() {
           return { ok: false, error: err };
         }
       }
-      return { ok: false, error: Tt('未找到 Croli 客户端可执行文件') };
+      return { ok: false, error: Tt('未找到 QuWork 客户端可执行文件') };
+    } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+  });
+  // 和守护进程共用安装探测：有 2.x 时优先打开 2.x。
+  ipcMain.handle('open-autoclaw-client', async () => {
+    try {
+      const { candidateClientPath } = await load('src/autoclawLocal.js');
+      const exe = candidateClientPath();
+      if (!exe) return { ok: false, error: Tt('未找到 AutoClaw 客户端可执行文件') };
+      const err = await shell.openPath(exe);
+      return err ? { ok: false, error: err } : { ok: true };
     } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
   });
   // WorkBuddy 切号后自动拉起：国内（WorkBuddy）/ 国际（WorkBuddyAI）是两个独立客户端，只拉目标档位
@@ -2031,8 +2230,7 @@ function registerAuthWindowIpc() {
       const fs = require('node:fs');
       const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
       const names = String(flavor || 'cn') === 'intl' ? ['WorkBuddyAI'] : ['WorkBuddy'];
-      for (const n of names) {
-        const cand = path.join(local, 'Programs', n, n + '.exe');
+      for (const cand of [...await customClientCands('workbuddy', names), ...names.map((n) => path.join(local, 'Programs', n, n + '.exe'))]) {
         if (process.platform === 'win32' && fs.existsSync(cand)) {
           const err = await shell.openPath(cand);
           if (!err) return { ok: true };
@@ -2049,8 +2247,7 @@ function registerAuthWindowIpc() {
       const fs = require('node:fs');
       const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
       const names = String(flavor || 'cn') === 'intl' ? ['CodeBuddy'] : ['CodeBuddy CN'];
-      for (const n of names) {
-        const cand = path.join(local, 'Programs', n, n + '.exe');
+      for (const cand of [...await customClientCands('workbuddy', names), ...names.map((n) => path.join(local, 'Programs', n, n + '.exe'))]) {
         if (process.platform === 'win32' && fs.existsSync(cand)) {
           const err = await shell.openPath(cand);
           if (!err) return { ok: true };

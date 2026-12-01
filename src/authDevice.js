@@ -34,7 +34,6 @@ import { startWorkbuddyLogin, pollWorkbuddyLogin } from './workbuddyAuth.js';
 import { startZcodeLogin, pollZcodeLogin } from './zcodeAuth.js';
 import { startMiniMaxLogin, pollMiniMaxLogin } from './minimaxAuth.js';
 import { startTraeLogin, pollTraeLogin } from './traeAuth.js';
-import { startCroliLogin, pollCroliLogin } from './croliAuth.js';
 import { buildAuthSnapshot } from './qwenworkApp.js';
 import { fetchUserinfo as fetchQwenworkProfile } from './qwenworkClient.js';
 
@@ -220,18 +219,22 @@ const FLOWS = {
   'workbuddy-intl': { start: startWorkbuddyLogin, poll: pollWorkbuddyLogin },
   'zcode-bigmodel': { start: startZcodeLogin, poll: pollZcodeLogin },
   'zcode-zai': { start: startZcodeLogin, poll: pollZcodeLogin },
+  'zcode-zai-cn': { start: startZcodeLogin, poll: pollZcodeLogin },
+  'zcode-zai_cn': { start: startZcodeLogin, poll: pollZcodeLogin },
   minimax: { start: startMiniMaxLogin, poll: pollMiniMaxLogin },
   'minimax-global': { start: (kind) => startMiniMaxLogin('global'), poll: pollMiniMaxLogin },
   // Trae：授权码 + PKCE 的本地回调流（与设备码轮询不同，poll 查的是本机回调监听抓没抓到）；
   // trae-intl 走国际站（www.trae.ai，同协议同 client_id，#99 10R 侧全链验证）
   trae: { start: startTraeLogin, poll: pollTraeLogin },
   'trae-intl': { start: startTraeLogin, poll: pollTraeLogin },
-  // Croli：授权码 + PKCE 的本地回调流（协议同桌面端 croli-server，clerk.croli.net，
-  // redirect_uri=/callback loopback 通配；凭据 = Clerk JWT + refresh 轮换）
-  croli: { start: startCroliLogin, poll: pollCroliLogin },
 };
 export const LOGIN_KINDS = Object.keys(FLOWS);
-const KIND_LABEL = { 'zcode-bigmodel': 'ZCode（BigModel）', 'zcode-zai': 'ZCode（Z.ai）' };
+const KIND_LABEL = {
+  'zcode-bigmodel': 'ZCode（BigModel）',
+  'zcode-zai': 'ZCode（Z.ai 国际）',
+  'zcode-zai-cn': 'ZCode（Z.ai 国内 4.0）',
+  'zcode-zai_cn': 'ZCode（Z.ai 国内 4.0）',
+};
 const labelOf = (kind) => KIND_LABEL[kind] || PROVIDER_LABEL[kind] || kind;
 
 function gcSessions() {

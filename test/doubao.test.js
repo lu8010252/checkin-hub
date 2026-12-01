@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 
 process.env.CREDITDADDY_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'creditdaddy-doubao-'));
 
@@ -74,6 +75,34 @@ const CLAIM_OK = {
 
 const CLAIM_IDEMPOTENT = { ...CLAIM_OK, data: { ...CLAIM_OK.data, idempotent: true } };
 
+const CLAIM_BIZ_WARNING = {
+  code: 0,
+  data: {
+    biz_error: {
+      code: 3,
+      message: '领取结果确认中，请稍后重试',
+      toast_status: 'warning',
+    },
+    task_status: 0,
+  },
+  msg: '',
+  message: '',
+};
+
+const CLAIM_BIZ_ALREADY = {
+  code: 0,
+  data: {
+    biz_error: {
+      code: 4,
+      message: '已领取',
+      toast_status: 'info',
+    },
+    task_status: 3,
+  },
+  msg: '',
+  message: '',
+};
+
 const LOGIN_INVALID = { data: null, code: 710012001, msg: '登录已过期，请重新登录', message: 'login invalid' };
 
 /** 注入 global fetch：fetchJsonRace 直连路径走 globalThis.fetch（无代理场景） */
@@ -116,12 +145,16 @@ test('fetchDoubaoStatus：会话失效（code 710012001 → auth=false）', asyn
   } finally { restore(); }
 });
 
-test('checkinDoubao：未签 → claim 成功（+200 额度，连续天数 +1）', async () => {
+test('checkinDoubao：未签 → landing/checkin 成功（+200 额度，连续天数 +1）', async () => {
   const calls = [];
-  const restore = stubFetch(async (url) => {
+  let claimPayload = null;
+  const restore = stubFetch(async (url, init) => {
     calls.push(String(url));
     if (url.includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
-    if (url.includes('/landing/checkin')) return mkRes(CLAIM_OK);
+    if (url.includes('/landing/checkin')) {
+      claimPayload = JSON.parse(init.body);
+      return mkRes(CLAIM_OK);
+    }
     throw new Error('unexpected url ' + url);
   });
   try {
@@ -130,6 +163,7 @@ test('checkinDoubao：未签 → claim 成功（+200 额度，连续天数 +1）
     assert.equal(r.claimedAmount, 200);
     assert.match(r.message, /连续 3 天/);
     assert.equal(calls.length, 2, '先 detail 后 checkin');
+    assert.deepEqual(claimPayload, { scene: 'pc_incentive_task_mvp_v3' });
   } finally { restore(); }
 });
 
@@ -155,6 +189,30 @@ test('checkinDoubao：claim 返回 idempotent=true → already（服务端幂等
     const r = await dc.checkinDoubao({ id: 'db1', name: '豆包A', provider: 'doubao', meta: { cookieSiteSession: { cookie: 'sid=X' } } });
     assert.equal(r.status, 'already');
     assert.match(r.message, /幂等/);
+  } finally { restore(); }
+});
+
+test('checkinDoubao：claim 返回 biz_error code 3 → failed 且展示业务友好文案', async () => {
+  const restore = stubFetch(async (url) => {
+    if (url.includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
+    return mkRes(CLAIM_BIZ_WARNING);
+  });
+  try {
+    const r = await dc.checkinDoubao({ id: 'db1', name: '豆包A', provider: 'doubao', meta: { cookieSiteSession: { cookie: 'sid=X' } } });
+    assert.equal(r.status, 'failed');
+    assert.match(r.message, /领取结果确认中/);
+  } finally { restore(); }
+});
+
+test('checkinDoubao：claim 返回 biz_error code 4 → already（服务端已发放）', async () => {
+  const restore = stubFetch(async (url) => {
+    if (url.includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
+    return mkRes(CLAIM_BIZ_ALREADY);
+  });
+  try {
+    const r = await dc.checkinDoubao({ id: 'db1', name: '豆包A', provider: 'doubao', meta: { cookieSiteSession: { cookie: 'sid=X' } } });
+    assert.equal(r.status, 'already');
+    assert.match(r.message, /已发放/);
   } finally { restore(); }
 });
 
@@ -190,5 +248,393 @@ test('cookieSites 配置表的 provider 全部在 PROVIDERS 白名单（豆包�
   const { PROVIDERS } = await import('../src/constants.js');
   for (const site of COOKIE_SITES) {
     assert.ok(PROVIDERS.includes(site.provider), `站点 ${site.id} 的 provider "${site.provider}" 不在 PROVIDERS 白名单——收割上报会被 store 拒绝`);
+  }
+  const doubao = COOKIE_SITES.find((s) => s.id === 'doubao');
+  assert.ok(doubao, 'doubao 站点必须存在');
+  assert.equal(doubao.entryOnly, undefined, 'doubao 已恢复为完整产品线，不得为 entryOnly');
+  assert.equal(doubao.verify, 'api', 'doubao 验证模式为 api');
+});
+
+test('doubaoClient：支持 account.token 作为会话 Cookie 兜底', async () => {
+  const restore = stubFetch(async (url) => {
+    if (url.includes('/detail/')) return mkRes(DETAIL_SIGNED);
+    throw new Error('unexpected url');
+  });
+  try {
+    const r = await dc.checkinDoubao({ id: 'db2', name: '豆包B', provider: 'doubao', token: 'sid=TOKEN_BASED' });
+    assert.equal(r.status, 'already');
+  } finally { restore(); }
+});
+
+test('doubaoLocal：decryptCookieValue 正确解密 v10 并剥离 32B Binding 头', async () => {
+  const { decryptCookieValue } = await import('../src/doubaoLocal.js');
+  const mockKey = crypto.randomBytes(32);
+  const nonce = crypto.randomBytes(12);
+  const plainText = 'sessionid_value_123456';
+  const prefix32 = crypto.randomBytes(32);
+  const payload = Buffer.concat([prefix32, Buffer.from(plainText, 'utf8')]);
+
+  const cipher = crypto.createCipheriv('aes-256-gcm', mockKey, nonce);
+  const ct = Buffer.concat([cipher.update(payload), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const rawEncrypted = Buffer.concat([Buffer.from('v10'), nonce, ct, tag]);
+
+  const dec = decryptCookieValue(rawEncrypted, mockKey);
+  assert.equal(dec, plainText, '解密后应正确剥离 32B 头并还原明文 Cookie');
+});
+
+test('doubaoLocal：detectDoubao 结构完整且为纯同步执行', async () => {
+  const { detectDoubao } = await import('../src/doubaoLocal.js');
+  const d = detectDoubao();
+  assert.equal(typeof d, 'object');
+  assert.equal(typeof d.exists, 'boolean');
+  assert.equal(typeof d.clientInstalled, 'boolean');
+  assert.equal(typeof d.running, 'boolean');
+  assert.equal(typeof d.dataDir, 'string');
+});
+
+test('doubaoLocal：extractDoubaoUid 优先匹配活跃 sessionid 对应的 multi_sids 条目', async () => {
+  const { extractDoubaoUid } = await import('../src/doubaoLocal.js');
+  const multi = encodeURIComponent('111111:sid_old|222222:sid_other|333333:sid_active|444444:sid_extra');
+  assert.equal(
+    extractDoubaoUid(`multi_sids=${multi}; sessionid=sid_active; sid_tt=sid_active; uid_tt=999999`),
+    '333333',
+    '多账号共存时应按 sessionid 精确匹配活跃 UID 而非盲取第 1 条'
+  );
+  assert.equal(
+    extractDoubaoUid(`multi_sids=${multi}; uid_tt=999999`),
+    '111111',
+    '无 sessionid 时回退 multi_sids 首项'
+  );
+  assert.equal(extractDoubaoUid('uid_tt=999999'), '999999', '无 multi_sids 时回退 uid_tt');
+});
+
+test('checkinDoubao：携带桌面设备上下文时使用 582478/pc_client 参数与 csrf 头', async () => {
+  const seen = [];
+  const restore = stubFetch(async (url, init) => {
+    seen.push({ url: String(url), headers: init.headers });
+    if (url.includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
+    if (url.includes('/landing/checkin')) return mkRes(CLAIM_OK);
+    throw new Error('unexpected url ' + url);
+  });
+  try {
+    const r = await dc.checkinDoubao({
+      id: 'db_pc',
+      name: '豆包 (工作)',
+      provider: 'doubao',
+      uid: '333333',
+      meta: {
+        doubaoDevice: { deviceId: '3581551264702008', installId: '1998259083587290', pcVersion: '2.37.16' },
+        cookieSiteSession: { cookie: 'sessionid=sid_active; passport_csrf_token=csrf_abc' },
+      },
+    });
+    assert.equal(r.status, 'checked-in');
+    assert.equal(seen.length, 2);
+    for (const req of seen) {
+      const u = new URL(req.url);
+      assert.equal(u.searchParams.get('aid'), '582478');
+      assert.equal(u.searchParams.get('client_platform'), 'pc_client');
+      assert.equal(u.searchParams.get('device_id'), '3581551264702008');
+      assert.equal(u.searchParams.get('fp'), 'verify_3581551264702008');
+      assert.equal(u.searchParams.get('iid'), '1998259083587290');
+      assert.equal(req.headers['x-tt-passport-csrf-token'], 'csrf_abc');
+      assert.match(req.headers['User-Agent'], /SamanthaDoubao\/2\.37\.16/);
+    }
+  } finally { restore(); }
+});
+
+test('checkinDoubao：服务端返回 710010702 / checked_in=false → failed 且提示明确', async () => {
+  let restore = stubFetch(async (url) => {
+    if (url.includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
+    return mkRes({ data: null, code: 710010702, msg: '系统错误', message: 'system error' });
+  });
+  try {
+    const r1 = await dc.checkinDoubao({ id: 'db1', name: '豆包A', provider: 'doubao', token: 'sid=X' }, { localFallback: false });
+    assert.equal(r1.status, 'failed');
+    assert.match(r1.message, /710010702/);
+  } finally { restore(); }
+
+  restore = stubFetch(async (url) => {
+    if (url.includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
+    return mkRes({ code: 0, data: { checked_in: false }, msg: '' });
+  });
+  try {
+    const r2 = await dc.checkinDoubao({ id: 'db1', name: '豆包A', provider: 'doubao', token: 'sid=X' });
+    assert.equal(r2.status, 'failed');
+    assert.match(r2.message, /未确认签到完成/);
+  } finally { restore(); }
+});
+
+test('checkinDoubao：服务端返回 710010702 时自动通过本机客户端自动化突破签到', async () => {
+  const { _setCdpForTests } = await import('../src/doubaoLocal.js');
+  let restore = stubFetch(async (url) => {
+    if (url.includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
+    return mkRes({ data: null, code: 710010702, msg: '系统错误', message: 'system error' });
+  });
+  _setCdpForTests(async () => ({
+    status: 'checked-in',
+    claimedAmount: 200,
+    message: '通过豆包客户端完成签到，+200 额度',
+  }));
+  try {
+    const r = await dc.checkinDoubao({ id: 'db1', name: '豆包A', provider: 'doubao', token: 'sid=X' });
+    assert.equal(r.status, 'checked-in');
+    assert.equal(r.claimedAmount, 200);
+    assert.match(r.message, /通过豆包客户端完成签到/);
+  } finally {
+    restore();
+    _setCdpForTests(null);
+  }
+});
+
+// ── 豆包风控话术（2026-11-28 用户反馈：「豆包 cdp 好像有时候也不能签到，自己手动点也不能签到」）──
+// 旧提示「请打开豆包客户端完成今日签到」「请在豆包窗口中点击「立即签到」」把用户推向手动这条路，
+// 而 710010702 是豆包官方对该账号的临时拦截——CD 代点和用户手点会被一起拦掉。用户照提示点了没反应，
+// 只能判定「CD 坏了」，于是不停重试（频繁重试正是加重风控的行为）。以下用例把新口径钉死：
+//   ① 说清「官方临时风控、不是 CD 出错、不是账号失效」；
+//   ② 明说手动点也多半点不动、别反复试，并给出「过几小时/明天再试」；
+//   ③ 每条 CDP 兜底失败分支都要带 reason + 可行动 message；
+//   ④ 旧的误导性话术不得再出现在任何返回值里。
+
+const RISK_BODY = { data: null, code: 710010702, msg: '系统错误', message: 'system error' };
+
+/** 风控场景跑一次签到：CDP 兜底结果由 cdpRet 注入（null = 不打代点通道） */
+async function riskCheckin(cdpRet, opts = {}) {
+  const { _setCdpForTests } = await import('../src/doubaoLocal.js');
+  const restore = stubFetch(async (url) => (url.includes('/detail/') ? mkRes(DETAIL_UNSIGNED) : mkRes(RISK_BODY)));
+  if (cdpRet) _setCdpForTests(async () => cdpRet);
+  try {
+    return await dc.checkinDoubao({ id: opts.id || 'db_risk', name: '豆包A', provider: 'doubao', token: 'sid=X' }, opts.options || {});
+  } finally {
+    restore();
+    if (cdpRet) _setCdpForTests(null);
+  }
+}
+
+/** 面板与词典都不该再出现的误导句（手动点在风控期同样无效） */
+function assertNoMisleadingLead(msg, where) {
+  assert.ok(!/请打开豆包客户端完成今日签到/.test(msg), `${where}：不得再让用户「打开豆包客户端完成今日签到」`);
+  assert.ok(!/请在豆包窗口中点击「立即签到」/.test(msg), `${where}：不得再把手动点击当成可行出路`);
+  assert.ok(!/客户端正在运行，请在豆包窗口中点击/.test(msg), `${where}：旧的「运行中请手动点」话术已废弃`);
+}
+
+test('风控双失败：提示讲清官方临时风控 + 手动点也拦 + 稍后再试别反复点，旧误导话术不再出现', async () => {
+  const r = await riskCheckin({ status: 'failed', reason: 'result_unconfirmed' });
+  assert.equal(r.status, 'failed');
+  assert.equal(r.riskBlocked, true, '必须带 riskBlocked 标记（面板据此改徽章措辞与 toast）');
+  assert.match(r.message, /豆包官方/, '要说清是谁在拦');
+  assert.match(r.message, /临时风控/, '定性成临时拦截，不是永久失效');
+  assert.match(r.message, /不是 CreditDaddy 出错/, '摘掉「CD 的 bug」这个误解');
+  assert.match(r.message, /不是账号失效|也不是账号失效/, '同上：别让误判成账号被封');
+  assert.match(r.message, /手动点.*也多半点不动|你自己.*也是同一结果/, '明说手动这条路同样被拦');
+  assert.match(r.message, /过几个小时或明天再签|过几个小时或明天再试/, '给出真正可行的下一步');
+  assert.match(r.message, /反复点不会更快通过|别再反复点|别反复点/, '劝阻加重风控的重试');
+  assertNoMisleadingLead(r.message, '风控双失败 message');
+});
+
+test('风控失败：CDP 各失败分支都返回带 reason 的可行动文案，并拼进完整提示', async () => {
+  const { doubaoCdpFailHint } = await import('../src/doubaoLocal.js');
+  const branches = [
+    ['platform_not_supported', /只在 Windows 上支持/],
+    ['client_not_installed', /没找到豆包桌面客户端/],
+    ['running_without_cdp', /不是 CreditDaddy 带调试端口拉起/],
+    ['cdp_start_timeout', /调试通道仍没就绪/],
+    ['chat_page_not_found', /没有打开聊天页/],
+    ['cdp_connect_failed', /调试通道握手失败/],
+    ['button_not_found', /没有「立即签到」按钮/],
+    ['result_unconfirmed', /页面没回签成功/],
+    ['page_risk_blocked', /页面直接回了风控/],
+  ];
+  for (const [reason, re] of branches) {
+    const hint = doubaoCdpFailHint(reason);
+    assert.ok(hint, `${reason} 必须有文案（空串=面板只能显示状态码）`);
+    assert.match(hint, re, `${reason} 文案要指向这一步的卡点`);
+    const r = await riskCheckin({ status: 'failed', reason });
+    assert.equal(r.status, 'failed');
+    assert.ok(r.message.includes(hint), `${reason} 的分支文案必须出现在最终 message 里，实际：${r.message}`);
+    assertNoMisleadingLead(r.message, `${reason} message`);
+    assertNoMisleadingLead(r.riskBrief, `${reason} riskBrief`);
+  }
+  assert.equal(doubaoCdpFailHint('not_a_real_reason'), '', '未知 reason 回空串（调用方按「只讲风控」降级）');
+});
+
+test('风控失败：客户端在跑但没带调试端口时，额外给出「完全退出豆包再点」的代点指引', async () => {
+  const r = await riskCheckin({ status: 'unsupported', reason: 'running_without_cdp' });
+  assert.equal(r.status, 'failed');
+  assert.match(r.message, /完全退出豆包客户端/, '要让「完全退出」这个动作写明（含托盘，否则进程还在）');
+  assert.match(r.message, /系统托盘也退干净/, '托盘残留是用户最常漏的一步');
+  assert.match(r.message, /带调试端口拉起/, '说明退出后 CD 能自己接管代点');
+});
+
+test('风控失败：toast 用短口径 riskBrief（带今日已试次数，不催促），完整说明留在 message', async () => {
+  // 计数落在 state.json 的 doubaoRiskBlocked，按天累计——面板拿 riskBrief 直接显示，
+  // 不再自己编「N 次」这种编不出来的数字
+  const id = 'db_brief_' + crypto.randomUUID();
+  const first = await riskCheckin({ status: 'failed', reason: 'button_not_found' }, { id });
+  assert.match(first.riskBrief, /今天已试 1 次/, `首次应有次数：${first.riskBrief}`);
+  assert.match(first.riskBrief, /别反复点/);
+  assert.ok(first.riskBrief.length < first.message.length, 'riskBrief 必须比 message 短（toast 活四秒）');
+
+  const second = await riskCheckin({ status: 'failed', reason: 'button_not_found' }, { id });
+  assert.match(second.riskBrief, /今天已试 2 次/, '同日第二次要累加，不能还是 1');
+
+  // 第三次起补上「别再点了 + 多日如此去找官方」的升级口径（次数从 state.json 读，与平台无关）
+  const third = await riskCheckin({ status: 'failed', reason: 'button_not_found' }, { id });
+  assert.equal(third.riskAttemptsToday, 3, 'riskAttemptsToday 透出计数供面板兜底');
+  assert.match(third.message, /今天已经试了 3 次都没签上/, `≥3 次要劝阻：${third.message}`);
+  assert.match(third.message, /豆包官方渠道反馈/, '连续失败要把出路指向官方，而不是让用户继续跟 CD 较劲');
+
+  const state = JSON.parse(fs.readFileSync(path.join(process.env.CREDITDADDY_HOME, 'state.json'), 'utf8'));
+  assert.equal(state.doubaoRiskBlocked.accounts[id], 3, '计数按「账号 × 天」落 state.json（供事后回看与次日归零）');
+  assert.match(state.doubaoRiskBlocked.day, /^\d{4}-\d{2}-\d{2}$/);
+
+  // 另一个号被拦时不得继承这个号的次数（多号同时风控是常态）
+  const other = await riskCheckin({ status: 'failed', reason: 'button_not_found' }, { id: id + '_other' });
+  assert.match(other.riskBrief, /今天已试 1 次/, `别的号应从 1 起算，实际：${other.riskBrief}`);
+});
+
+test('风控失败：localFallback:false 时不打代点通道，只给风控本身的话术', async () => {
+  const { _setCdpForTests } = await import('../src/doubaoLocal.js');
+  let called = 0;
+  _setCdpForTests(async () => { called++; return { status: 'failed', reason: 'result_unconfirmed' }; });
+  const restore = stubFetch(async (url) => (url.includes('/detail/') ? mkRes(DETAIL_UNSIGNED) : mkRes(RISK_BODY)));
+  try {
+    const r = await dc.checkinDoubao(
+      { id: 'db_nofb', name: '豆包A', provider: 'doubao', token: 'sid=X' },
+      { localFallback: false },
+    );
+    assert.equal(called, 0, '调用方明确不要兜底时不许偷偷拉起客户端');
+    assert.equal(r.riskBlocked, true);
+    assert.match(r.message, /豆包官方/);
+    assertNoMisleadingLead(r.message, 'localFallback:false message');
+  } finally {
+    restore();
+    _setCdpForTests(null);
+  }
+});
+
+// 风控结果必须落进账号 lastResult 并透到 /api/accounts/:id/checkin 响应——toast 只活四秒，
+// 用户事后回看豆包卡片时必须还能读到「是官方风控、手动点也点不动、别反复试」
+// （2026-11-28 用户反馈的原始痛点：提示一闪而过，回头只能再点一次）。
+test('风控结果落 lastResult（riskBlocked/riskBrief 随行）且签到接口响应透出同样字段', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'creditdaddy-doubao-risk-'));
+  fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ panelKey: '', panelKeyHash: '' }));
+  const accId = 'db-risk-e2e';
+  fs.writeFileSync(path.join(home, 'accounts.json'), JSON.stringify([{
+    id: accId, name: '豆包 (风控)', provider: 'doubao', uid: '2939432207653085', token: '',
+    meta: { cookieSiteSession: { cookie: 'sessionid=riskabc; uid=2939432207653085', capturedAt: '2026-11-28T01:00:00.000Z' }, cookieSiteId: 'doubao' },
+    lastResult: null, lastCheckin: null, createdAt: '2026-11-28T01:00:00.000Z',
+  }], null, 2));
+
+  const savedHome = process.env.CREDITDADDY_HOME;
+  process.env.CREDITDADDY_HOME = home;
+  const real = globalThis.fetch;
+  const { _setCdpForTests } = await import('../src/doubaoLocal.js');
+  _setCdpForTests(async () => ({ status: 'failed', reason: 'result_unconfirmed' }));
+  let daemon;
+  try {
+    globalThis.fetch = async (url) => (String(url).includes('/detail/') ? mkRes(DETAIL_UNSIGNED) : mkRes(RISK_BODY));
+    daemon = await import('../src/daemon.js');
+    const { server, port } = await daemon.startDaemon(0, '127.0.0.1');
+    try {
+      const call = async (method, p) => {
+        const res = await real(`http://127.0.0.1:${port}${p}`, { method, headers: { 'Content-Type': 'application/json' } });
+        return { status: res.status, body: await res.json().catch(() => ({})) };
+      };
+
+      const rp = await call('POST', `/api/accounts/${accId}/checkin`);
+      const r = rp.body.results && rp.body.results[0];
+      assert.equal(r.status, 'failed');
+      assert.equal(r.riskBlocked, true, '签到接口响应必须带 riskBlocked（面板 toast 由此切短口径）');
+      assert.match(r.riskBrief, /今天已试/, 'riskBrief 带次数');
+      assert.match(r.message, /豆包官方/, '完整说明随 message 走');
+
+      const row = JSON.parse(fs.readFileSync(path.join(home, 'accounts.json'), 'utf8')).find((a) => a.id === accId);
+      assert.equal(row.lastResult.status, 'failed');
+      assert.equal(row.lastResult.riskBlocked, true, '风控事实必须落 lastResult——徽章与卡片说明靠它，不能只在 toast 里活四秒');
+      assert.match(row.lastResult.riskBrief, /今天已试/, 'riskBrief 落盘，面板刷新后仍拿得到');
+      assert.match(row.lastResult.message, /豆包官方/, '完整话术落盘');
+    } finally {
+      await new Promise((res) => server.close(res));
+    }
+  } finally {
+    _setCdpForTests(null);
+    globalThis.fetch = real;
+    process.env.CREDITDADDY_HOME = savedHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ── 面板徽章「未领取」与「已签到」矛盾的根因回归（2026-11-27 用户实测）──
+// 现象：日志已打出「豆包 就地重探通过（累计 2200 点，签到已签）」，账号行徽章仍是「未领取」，
+// 两者互相矛盾且看着像「签到不生效」。根因两条，本用例各钉一条：
+//   ① daemon 的重探路径读到上游 checkedIn=true 只写进日志，不落 lastResult / qoderDailyDone
+//      ——账号行 lastResult 恒 null，面板 statusOf 只能落到兜底「未领取」；
+//   ② /api/status 的 todayByProduct 缺 doubao 键，面板回退 state.today（Qoder 的 10 点翻日界），
+//      而签到轮落库按 0 点界（dayKey(provider)）——每天 0–10 点两处必然错开，
+//      即便补了 ① 也翻不成「今日已领」。
+// 全程 stub globalThis.fetch，绝不真打上游（detail 接口返回 DETAIL_SIGNED 样例）。
+test('重探读到上游已签 → 落 lastResult(already) + todayDone，且 /api/status 的 doubao 日界与落库同源', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'creditdaddy-doubao-badge-'));
+  fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ panelKey: '', panelKeyHash: '' }));
+  const accId = 'db-badge-1';
+  fs.writeFileSync(path.join(home, 'accounts.json'), JSON.stringify([{
+    id: accId, name: '豆包 (工作)', provider: 'doubao', uid: '2939432207653084', token: '',
+    meta: { cookieSiteSession: { cookie: 'sessionid=abc; uid=2939432207653084', capturedAt: '2026-11-27T03:26:34.000Z' }, cookieSiteId: 'doubao' },
+    lastResult: null, lastCheckin: null, createdAt: '2026-11-27T03:26:34.000Z',
+  }], null, 2));
+
+  const savedHome = process.env.CREDITDADDY_HOME;
+  process.env.CREDITDADDY_HOME = home;
+  const real = globalThis.fetch;
+  const seen = [];
+  globalThis.fetch = async (url, init) => {
+    seen.push(String(url));
+    if (String(url).includes('/detail/')) return mkRes(DETAIL_SIGNED);
+    return mkRes({ code: 0 });
+  };
+  let daemon;
+  try {
+    daemon = await import('../src/daemon.js');
+    const { server, port } = await daemon.startDaemon(0, '127.0.0.1');
+    try {
+      const call = async (method, p, body) => {
+        const res = await real(`http://127.0.0.1:${port}${p}`, {
+          method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined,
+        });
+        return { status: res.status, body: await res.json().catch(() => ({})) };
+      };
+
+      const rp = await call('POST', '/api/cookie-sites/doubao/reprobe', { accountId: accId });
+      assert.equal(rp.status, 200, '重探应成功：' + JSON.stringify(rp.body));
+      assert.equal(rp.body.results[0].ok, true, '上游会话有效');
+      assert.equal(rp.body.results[0].balance, 600, '体验额度照旧回填');
+
+      const row = JSON.parse(fs.readFileSync(path.join(home, 'accounts.json'), 'utf8')).find((a) => a.id === accId);
+      assert.equal(row.lastResult?.status, 'already',
+        '上游已签必须落 lastResult=already——此前恒 null，面板徽章停在「未领取」与日志矛盾');
+      assert.match(row.lastResult.message, /已签到/);
+      assert.equal(row.lastResult.amount, 200, '签到发放额随上游 reward 落库（徽章带 +N）');
+      assert.ok(row.lastCheckin, 'lastCheckin 补记');
+
+      const st = JSON.parse(fs.readFileSync(path.join(home, 'state.json'), 'utf8'));
+      assert.ok(st.qoderDailyDone?.[accId], 'todayDone 必须补记该账号的签到业务日');
+
+      const status = await call('GET', '/api/status');
+      assert.equal(status.body.todayByProduct.doubao, st.qoderDailyDone[accId],
+        '面板按 todayByProduct[product] 比对徽章，两处日界必须同源（缺 doubao 键时回退 Qoder 10 点界，0–10 点必然错开）');
+
+      // 未签场景不得反填 failed（真实失败结果不能被一次重探冲掉）
+      globalThis.fetch = async (url) => (String(url).includes('/detail/') ? mkRes(DETAIL_UNSIGNED) : mkRes({ code: 0 }));
+      await call('POST', '/api/cookie-sites/doubao/reprobe', { accountId: accId });
+      const row2 = JSON.parse(fs.readFileSync(path.join(home, 'accounts.json'), 'utf8')).find((a) => a.id === accId);
+      assert.equal(row2.lastResult.status, 'already', '未签时保留上一次结果，不写 failed');
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    globalThis.fetch = real;
+    process.env.CREDITDADDY_HOME = savedHome;
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });
