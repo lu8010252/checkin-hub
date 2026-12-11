@@ -20,6 +20,7 @@
  *   POST   /api/checkin                全部签到 {provider?, skipIfCheckedToday?}
  *   POST   /api/auth/device/start      发起浏览器登录 {provider: qoder / qoder-cn / workbuddy / workbuddy-intl / zcode-bigmodel / zcode-zai / minimax}
  *   POST   /api/auth/device/poll       轮询浏览器登录结果 {sessionId}
+ *   POST   /api/auth/device/callback   跨机兜底：粘贴浏览器停在的 127.0.0.1 回调地址 {sessionId, url}（LobsterAI）
  *   GET    /api/local/detect           检测本机 Qoder 客户端 / IDE / CLI
  *   POST   /api/local/scan             读取本机已登录账号（解密客户端凭据 + 扫描旧版 IDE）
  *   POST   /api/local/import           导入扫描候选 {candidateId, provider?, name?}
@@ -38,6 +39,11 @@
  *   PUT    /api/settings               设置/修改/关闭面板访问密码 {panelKey? | disable?}
  *   POST   /api/export                 导出账号 {password, provider?}（口令必填，10router 兼容加密文件）
  *   POST   /api/import                 导入账号 {data, password?}（CreditDaddy / 10router 导出文件）
+ *   GET    /api/webdav                 WebDAV 备份配置（口令不回显，只回 hasPassword）
+ *   PUT    /api/webdav                 保存 WebDAV 配置 {url, user?, password?, fileName?}
+ *   POST   /api/webdav/test            测试 WebDAV 连接（OPTIONS 探活）
+ *   POST   /api/webdav/backup          备份到 WebDAV {password}（口令必填，加密信封上传）
+ *   POST   /api/webdav/restore         从 WebDAV 恢复 {password}（下载解密，账号合并导入）
  *   GET    /                           Web 面板
  */
 
@@ -79,6 +85,8 @@ import * as minimaxGateway from './minimaxGateway.js';
 import * as traeGateway from './traeGateway.js';
 import { fetchClaimPlans, claimPlan, fetchCaptchaConfig, proxyFirst, setProxyFirst, proxyUrl, setProxyUrl, autoClaimEnabled, autoClaimUntil, setAutoClaimEnabled, claimIntervalMin, setClaimIntervalMin, claimWindowMin, setClaimWindowMin, dailyClaimPlan, setDailyClaimPlan } from './zcodeClient.js';
 import { exportAccounts, buildExportPayload, parseImport, TransferError } from './transfer.js';
+import { loadWebdavConfig, saveWebdavConfig, publicWebdavConfig, testWebdav, backupToWebdav, restoreFromWebdav, WebdavError } from './webdavBackup.js';
+import { DavError } from './webdav.js';
 import { syncAccountsTo10r } from './tenrouterAccounts.js';
 import { runCheckinTick, getSchedulerInfo, dayKey, enableZcodeAutoClaimWindow, refreshZcodeScheduler, refreshZcodeDailyPlan, pollZcodeNow, resyncAutoCheckinScheduler, zcodeDailyPlanInfo } from './checkin.js';
 /** 每日定时计划的对外形状（GET/PUT /api/zcode/net 都回它；nextRunAt 由 checkin.js 时钟维护）。
@@ -90,13 +98,14 @@ import { detectQuwork, quworkLiveAccount, quworkCurrentUid } from './quworkLocal
 import { umidInfo, installUmid } from './qoderUmid.js';
 import * as tenrouter from './tenrouter.js';
 import * as zcodeGateway from './zcodeGateway.js';
-import { startDeviceFlow, pollDeviceFlow, LOGIN_KINDS } from './authDevice.js';
+import { startDeviceFlow, pollDeviceFlow, completeLoginFromCallback, submitDeviceCallback, LOGIN_KINDS } from './authDevice.js';
 import { detectInstalls, scanLocalTokens, putCandidate, peekCandidate } from './localDetect.js';
 import { PROVIDER_LABEL, APP_VERSION, PROVIDERS, PROJECT_URL } from './constants.js';
 import { getLocale, setLocale, normalizeLocale, loadDict, t as tr } from './i18n.js';
+import { renderAuthCallbackPage } from './authCallbackPage.js';
 import { getAnnouncements } from './announcements.js';
 
-const PRODUCT_IDS = ['qoder', 'qwenwork', 'workbuddy', 'zcode', 'mirasim', 'catpaw', 'trae', 'minimax', 'loomy', 'dumate', 'quwork', 'autoclaw'];
+const PRODUCT_IDS = ['qoder', 'qwenwork', 'workbuddy', 'zcode', 'mirasim', 'catpaw', 'trae', 'minimax', 'loomy', 'dumate', 'quwork', 'autoclaw', 'lobsterai'];
 
 /** 面板访问密码：面板「设置」写入的 settings.json.panelKey 优先（可设 / 可关）；
  *  未设置（或被面板关闭）时回退环境变量 CREDITDADDY_PASSWORD（fnOS / 命令行部署注入），
@@ -643,6 +652,28 @@ async function readBody(req) {
   }
   const raw = Buffer.concat(chunks).toString('utf8');
   try { return raw ? JSON.parse(raw) : {}; } catch { throw new HttpError(400, '请求体不是合法 JSON'); }
+}
+
+const LOOMY_WECHAT_CALLBACK_PATH = '/oauth/wechat/callback';
+/** 回环兜底页也走项目统一模板（72×72 内联 SVG 圆徽），与其它授权完成页一致 */
+function renderLoomyWechatCallback() {
+  return renderAuthCallbackPage({
+    pageTitle: tr('Loomy 微信扫码'),
+    heading: tr('微信授权已完成'),
+    body: tr('授权码已交给 CreditDaddy，请回到面板点「登录并导入」。'),
+    ok: true,
+  });
+}
+
+/** 官网回调页的兜底通道：把微信跳到官网的 code/state 接回本机，再交给面板。
+ *  仅认 state 已发起的两笔扫码（10 分钟内）、精确路径与单份 code/state；官网回调页
+ *  在扫码成功后把浏览器跳到这里（state 是发起时由我们生成、原样交给微信的）。 */
+function isLoomyWechatCallbackRequest(req, url) {
+  return req.method === 'GET'
+    && url.pathname === LOOMY_WECHAT_CALLBACK_PATH
+    && [...url.searchParams.keys()].every((k) => k === 'code' || k === 'state')
+    && url.searchParams.getAll('code').length === 1
+    && url.searchParams.getAll('state').length === 1;
 }
 
 /** 常量时间比较，避免通过响应时间逐字符猜出密钥；
@@ -1416,11 +1447,12 @@ async function handleApi(req, res, url) {
         // 硬切换：总是先关客户端再写（客户端退出清理会回写旧登录，温和路径会被冲掉），
         // 写完延时复核；面板收到 closedClient 后自动重新拉起客户端
         const r = await hardSwitchLoomy(target);
-        logger.info('DAEMON', r.alreadyActive ? 'Loomy 当前已是 {name}' : r.verified ? 'Loomy 已切换到 {name}(凭据已写入并重开客户端;客户端界面登录态以其内部存储为准,若仍显示旧账号需在客户端内退出重登)' : 'Loomy 已切换到 {name},但凭据复核未落定(疑似有进程回写)', { name: target.name || target.id });
+        logger.info('DAEMON', r.alreadyActive ? 'Loomy 当前已是 {name}' : r.verified ? 'Loomy 已切换到 {name}(凭据已写入并复核)' : 'Loomy 已切换到 {name},但凭据复核未落定(疑似有进程回写)', { name: target.name || target.id });
         return json(res, 200, { ok: true, ...r });
       } catch (e) {
         logger.warn('DAEMON', 'Loomy 切换到 {name} 失败:{err}', { name: target.name || target.id, err: e.message });
-        return json(res, e.loomyNotInstalled ? 409 : 400, { error: e.message, code: e.loomyNotInstalled ? 'LOOMY_NOT_INSTALLED' : undefined });
+        const code = e.loomyNotInstalled ? 'LOOMY_NOT_INSTALLED' : e.loomyNeedWebSession ? 'LOOMY_NEED_WEB_SESSION' : e.loomyV2Unsupported ? 'LOOMY_V2_UNSUPPORTED' : undefined;
+        return json(res, code ? 409 : 400, { error: e.message, code });
       }
     }
     if (target.provider === 'dumate') {
@@ -1616,6 +1648,22 @@ async function handleApi(req, res, url) {
     if (!body?.sessionId) return json(res, 400, { error: '缺少 sessionId' });
     try {
       return json(res, 200, await pollDeviceFlow(body.sessionId));
+    } catch (e) { return json(res, 500, { error: e.message }); }
+  }
+  // 粘贴回调 URL / code 完成登录：
+  //   - raw（Antigravity）：授权已在浏览器完成、但 CD 直连 Google 换票失败时的兜底，走 fetchJsonRace 换票入库
+  //   - sessionId + url（LobsterAI）：跨机时把浏览器停在的 127.0.0.1 回调地址粘回面板交给会话，下一次 poll 换票入库
+  if (p === '/api/auth/device/callback' && method === 'POST') {
+    const body = await readBody(req).catch(() => ({}));
+    if (body?.sessionId && body?.url) {
+      try {
+        return json(res, 200, submitDeviceCallback(String(body.sessionId), String(body.url)));
+      } catch (e) { return json(res, 400, { error: e.message }); }
+    }
+    if (!body?.raw) return json(res, 400, { error: body?.sessionId ? '缺少 sessionId 或 url' : '请粘贴回调地址或授权码' });
+    try {
+      const r = await completeLoginFromCallback(body.provider || 'antigravity', body.raw);
+      return json(res, r.status === 'failed' ? 400 : 200, r);
     } catch (e) { return json(res, 500, { error: e.message }); }
   }
 
@@ -2270,6 +2318,54 @@ async function handleApi(req, res, url) {
     }
   }
 
+  // ── Loomy 2.0 微信扫码登录（官网 workspace 协议）──
+  if (p === '/api/loomy/wechat/qr' && method === 'POST') {
+    try {
+      const { createLoomyWechatQr } = await import('./loomyWechat.js');
+      return json(res, 200, { success: true, ...(await createLoomyWechatQr()) });
+    } catch (e) {
+      return json(res, 400, { error: e.message });
+    }
+  }
+  if (p === '/api/loomy/wechat/status' && method === 'POST') {
+    const body = await readBody(req).catch(() => ({}));
+    try {
+      const { peekLoomyWechatCode } = await import('./loomyWechat.js');
+      return json(res, 200, { success: true, ...(peekLoomyWechatCode(body?.state) || {}) });
+    } catch (e) {
+      return json(res, 400, { error: e.message });
+    }
+  }
+  if (p === '/api/loomy/wechat/login' && method === 'POST') {
+    const body = await readBody(req).catch(() => ({}));
+    try {
+      const { exchangeLoomyWechat } = await import('./loomyWechat.js');
+      const { credential, webCookie } = await exchangeLoomyWechat(body?.callback);
+      const result = await addAccount({
+        provider: 'loomy',
+        token: credential.session,
+        uid: credential.userId || null,
+        name: credential.userId ? `Loomy (${credential.userId.slice(-8)})` : tr('Loomy (微信)'),
+        expiresAt: Number.isFinite(credential.expiresAt) ? new Date(credential.expiresAt).toISOString() : null,
+        source: 'wechat-qr',
+        meta: {
+          loomyVersion: 2,
+          loomyCoreSession: credential,
+          ...(webCookie ? { loomyWebSession: { cookie: webCookie, capturedAt: new Date().toISOString() } } : {}),
+          loggedInAt: new Date().toISOString(),
+        },
+      }, { trusted: true });
+      const account = result.account;
+      logger.info('DAEMON', 'Loomy 微信扫码登录成功:{name}{dup}', { name: account.name || account.uid, dup: result.duplicate ? '(已有账号,凭据已更新)' : '' });
+      return json(res, 200, { success: true, duplicate: Boolean(result.duplicate), account: publicAccount(account) });
+    } catch (e) {
+      // 官网真实错误码落日志：此前一律回「微信登录已失效」，把账号侧未完成/会话过期
+      // 两种真因盖掉，用户只能反复重扫也看不出差别。
+      logger.warn('DAEMON', 'Loomy 微信扫码登录失败：{err}（官网码 {code}）', { err: e.message, code: e.code || '—' });
+      return json(res, 400, { error: e.message, code: e.code || '', ...(e.needPhone ? { needPhone: true } : {}) });
+    }
+  }
+
   // ── AutoClaw 国内版（+86）短信直登：CD 独占的小号（口径 (a)，见 docs/autoclaw-login-invite-sync-feasibility.md） ──
   if (p === '/api/autoclaw-cn/sms/send' && method === 'POST') {
     const body = await readBody(req).catch(() => ({}));
@@ -2292,6 +2388,20 @@ async function handleApi(req, res, url) {
     }
   }
 
+  // ── LobsterAI 我的邀请码（纯读：GET /api/invitation/progress + reward-credits；
+  //    不调 POST /api/invitation/code，不生成码、无副作用） ──
+  const lbMyInviteMatch = p.match(/^\/api\/accounts\/([\w-]+)\/lobsterai\/my-invite-code$/);
+  if (lbMyInviteMatch && method === 'GET') {
+    const account = (await loadAccounts()).find((a) => a.id === lbMyInviteMatch[1] && a.provider === 'lobsterai');
+    if (!account) return json(res, 404, { error: 'LobsterAI 账号不存在' });
+    try {
+      const { fetchLobsteraiInviteForAccount } = await import('./lobsteraiClient.js');
+      const log = (m) => logger.info('QUOTA', '{name}:{msg}', { name: account.name || account.id, msg: m });
+      return json(res, 200, { ok: true, ...(await fetchLobsteraiInviteForAccount(account, refreshContext(account, log))) });
+    } catch (e) {
+      return json(res, e.auth ? 401 : 502, { error: e.message });
+    }
+  }
   // ── AutoClaw 邀请（裂变）码：端点反解自客户端 app.asar，10Router 全无实现 ──
   // 我的邀请码（读）。⚠ 上游 bind_inviter_reward_event="bind_and_query"：读 status 也参与
   // 发奖结算，所以这条只在面板打开弹窗时打一次，绝不进额度轮询 / 状态轮询。
@@ -2437,11 +2547,11 @@ async function handleApi(req, res, url) {
         ...(mmBuild === 'cn' ? { intlWarning: '当前安装的 MiniMax Code 是国内版构建（更新源 minimax.chat），国际版账号在该客户端里无法登录——请到国际站 agent.minimax.io 安装英文版客户端（覆盖安装即可，两套凭据互不干扰）' } : {}),
       });
     } catch (e) { errors.push({ file: '~/.minimax/auth/prod/en/.../auth.json', error: e.message }); }
-    // 8) 讯飞 Loomy 客户端：读取 Public\Loomy\userData\auth-session.json 当前登录
+    // 8) 讯飞 Loomy 客户端：优先读取 Loomy 2.0 (~/.loomy/Cache/official-models/session.enc)，回退 1.x Public\Loomy
     try {
       const lm = await loomyLiveAccount();
       if (lm) addRecord(lm, { source: 'Loomy 当前登录', current: true });
-    } catch (e) { errors.push({ file: 'loomy/auth-session.json', error: e.message }); }
+    } catch (e) { errors.push({ file: 'loomy/session.enc', error: e.message }); }
     // 8.5) DuMate 百度搭子客户端：本地解密 qianfan-desktop-app/auth.json（AES-256-GCM，密钥不出本机）
     try {
       const dm = await dumateLiveAccount();
@@ -2768,6 +2878,9 @@ async function handleApi(req, res, url) {
                                                 // state.today（Qoder 的 10 点界），每天 0–10 点徽章与落库日界错开、永远翻不成「今日已领」
         doubao: dayKey(Date.now(), 'doubao'),   // 豆包（账号会话签到线）：0 点翻日，同上
         autoclaw: dayKey(Date.now(), 'autoclaw'),   // AutoClaw 每日签到：上游按北京时间 0 点换日（10R autoclawCheckin 同口径）
+        lobsterai: dayKey(Date.now(), 'lobsterai'), // LobsterAI 侧栏每日签到：UTC+8 0 点翻日（10R lobsteraiCheckin 同口径）
+        loomy: dayKey(Date.now(), 'loomy'),     // Loomy 每日签到：签到轮按 dayKey(now, 'loomy') 落库（0 点翻日），
+                                                // 缺这一行时面板回退 state.today（Qoder 的 10 点界），每天 0–10 点徽章翻不成「今日已领」
         zcode: dayKey(Date.now(), 'zcode'),     // ZCode 活动领取：单日活动 0 点刷新——徽标按日界而非 26h 窗口（2026-11-20 用户实测「还有前一天的领取记录」）
       },
       scheduler: await getSchedulerInfo(),
@@ -2816,7 +2929,7 @@ async function handleApi(req, res, url) {
       minimaxGlobalCurrentUid: mmgLiveUid,
       minimaxClient: (() => { const d = detectMiniMax('cn'); return { installed: d.installed, signedIn: d.signedIn, running: d.running, buildLang: d.buildLang }; })(),
       loomyCurrentUid: currentLoomyUid(),
-      loomyClient: (() => { const d = detectLoomy(); return { installed: d.clientInstalled, signedIn: d.signedIn, running: d.running }; })(),
+      loomyClient: (() => { const d = detectLoomy(); return { installed: d.clientInstalled, signedIn: d.signedIn, running: d.running, isV2: Boolean(d.isV2) }; })(),
       dumateClient: (() => { const d = detectDumate(); return { installed: d.clientInstalled, signedIn: d.signedIn, running: d.running }; })(),
       dumateCurrentUid: readDumateCredential()?.uid || null,
       // QuWork 客户端态：installed/dbExists 来自 quworkLocal 只读探测，running 走 winProc 快照
@@ -2853,6 +2966,8 @@ async function handleApi(req, res, url) {
       autoclawInviteDefault: typeof settings.autoclawInviteDefault === 'string' ? settings.autoclawInviteDefault : '',
       // 后台静默下载更新开关（桌面壳每次检查更新前实时读；缺省 true = 维持静默下载现状）
       updateSilentDownload: settings.updateSilentDownload !== false,
+      // 托盘轻量化：面板收进托盘 10 分钟后回收渲染进程（缺省 true；仅桌面壳有意义）
+      trayRendererRecycle: settings.trayRendererRecycle !== false,
       // 自定义客户端安装目录（2026-11-30 通用机制）：产品线 → 安装目录，面板设置→通用维护
       clientInstallDirs: settings.clientInstallDirs && typeof settings.clientInstallDirs === 'object' ? settings.clientInstallDirs : {},
     });
@@ -2879,6 +2994,11 @@ async function handleApi(req, res, url) {
     // 改完下次检查即生效，无需重启壳。缺省 true = 维持现状（检测到新版本后台静默下载、退出时安装）
     if (typeof body?.updateSilentDownload === 'boolean') {
       await saveSettings({ updateSilentDownload: body.updateSilentDownload });
+    }
+    // 托盘轻量化开关（面板「设置 → 通用」）：桌面壳监听 settings.json 变更即时生效，
+    // 关掉即撤销待回收计时器；缺省 true = 隐藏 10 分钟后回收面板渲染进程。
+    if (typeof body?.trayRendererRecycle === 'boolean') {
+      await saveSettings({ trayRendererRecycle: body.trayRendererRecycle });
     }
     // 自定义客户端安装目录（2026-11-30 通用机制）：整份 map 替换（面板每次带全量）。
     // 校验：产品线必须在册；目录空串=清除该线；非空必须存在且是目录（.app 束也认），
@@ -2927,6 +3047,10 @@ async function handleApi(req, res, url) {
     // 「请求未携带任何设置字段」红错——952e2583 给预填码补分支的同款教训）
     if (typeof body?.updateSilentDownload === 'boolean') {
       return json(res, 200, { ok: true, panelKeyEnabled: panelKeyRequired(), locale: getLocale(), updateSilentDownload: body.updateSilentDownload });
+    }
+    // 轻量化开关单独保存同样回 200（同款 400 误报教训）
+    if (typeof body?.trayRendererRecycle === 'boolean') {
+      return json(res, 200, { ok: true, panelKeyEnabled: panelKeyRequired(), locale: getLocale(), trayRendererRecycle: body.trayRendererRecycle });
     }
     // 安装目录单独保存也回 200（同款 400 误报教训）；resolved 回每线找到的 exe 供面板提示
     if (body?.clientInstallDirs !== undefined) {
@@ -2986,6 +3110,72 @@ async function handleApi(req, res, url) {
     const skipped = r.skipped + parsed.skipped;
     logger.info('DAEMON', '导入完成({source}):新增 {added},续期 {updated},跳过 {skipped}', { source: parsed.source, added: r.added, updated: r.updated, skipped });
     return json(res, 200, { added: r.added, updated: r.updated, skipped, source: parsed.source });
+  }
+
+  // ─── WebDAV 备份 / 恢复（参考 FlClash；传输层见 webdav.js，业务见 webdavBackup.js）───
+  if (p === '/api/webdav' && method === 'GET') {
+    return json(res, 200, publicWebdavConfig(await loadWebdavConfig()));
+  }
+  if (p === '/api/webdav' && method === 'PUT') {
+    const body = await readBody(req).catch(() => ({}));
+    try {
+      const view = await saveWebdavConfig({
+        url: body?.url,
+        user: body?.user,
+        password: body?.password,   // undefined = 不修改；null/空串 = 清除
+        fileName: body?.fileName,
+      });
+      return json(res, 200, { ok: true, ...view });
+    } catch (e) {
+      if (e instanceof WebdavError) return json(res, 400, { error: e.message, code: e.code });
+      throw e;
+    }
+  }
+  if (p === '/api/webdav/test' && method === 'POST') {
+    try {
+      await testWebdav();
+      return json(res, 200, { ok: true });
+    } catch (e) {
+      if (e instanceof WebdavError) return json(res, 400, { error: e.message, code: e.code });
+      logger.warn('DAEMON', 'WebDAV 连接测试失败:{message}', { message: e.message });
+      return json(res, 502, { error: e.message, code: 'UNREACHABLE' });
+    }
+  }
+  if (p === '/api/webdav/backup' && method === 'POST') {
+    const body = await readBody(req).catch(() => ({}));
+    const password = typeof body?.password === 'string' ? body.password : '';
+    // 日志不落口令与 token；条数 / 路径 / 字节在 webdavBackup 内部记录
+    try {
+      const r = await backupToWebdav({ password });
+      return json(res, 200, { ok: true, ...r });
+    } catch (e) {
+      if (e instanceof WebdavError) {
+        logger.warn('DAEMON', 'WebDAV 备份失败:{code}', { code: e.code });
+        return json(res, e.code === 'NOT_CONFIGURED' || e.code === 'PASSWORD_REQUIRED' ? 400 : 502, { error: e.message, code: e.code });
+      }
+      if (e instanceof DavError) return json(res, 502, { error: e.message, code: 'DAV' });
+      throw e;
+    }
+  }
+  if (p === '/api/webdav/restore' && method === 'POST') {
+    const body = await readBody(req).catch(() => ({}));
+    const password = typeof body?.password === 'string' ? body.password : '';
+    try {
+      const r = await restoreFromWebdav({ password });
+      // 恢复可能改了语言 / 自动签到开关 / 间隔：与 PUT /api/settings 同口径刷新进程内 locale
+      // 并重同步调度器；失败不吞掉恢复结果（数据已落盘，下一轮 tick / 重启后自然一致）
+      if (r.locale) setLocale(r.locale);
+      await resyncAutoCheckinScheduler().catch((e) =>
+        logger.warn('DAEMON', '恢复后重同步签到调度器失败:{message}', { message: e.message }));
+      return json(res, 200, { ok: true, ...r });
+    } catch (e) {
+      if (e instanceof WebdavError) {
+        logger.warn('DAEMON', 'WebDAV 恢复失败:{code}', { code: e.code });
+        return json(res, e.code === 'NOT_CONFIGURED' || e.code === 'NEED_PASSWORD' ? 400 : 502, { error: e.message, code: e.code });
+      }
+      if (e instanceof DavError) return json(res, 502, { error: e.message, code: 'DAV' });
+      throw e;
+    }
   }
 
   // 重启服务（桌面客户端或 CLI）
@@ -3093,6 +3283,18 @@ export async function startDaemon(port = DEFAULT_PORT, host = '127.0.0.1') {
       return json(res, 400, { error: 'malformed request line' });
     }
     try {
+      // Loomy 微信回调兜底：必须在全局 Host/Origin 闸之前——系统浏览器从官网跳来时
+      // Host 是 127.0.0.1:port，Origin 是官网（或没有）；路由自身只认已登记的 state。
+      if (isLoomyWechatCallbackRequest(req, url)) {
+        try {
+          const { receiveLoomyWechatCode } = await import('./loomyWechat.js');
+          receiveLoomyWechatCode(url.searchParams.get('code'), url.searchParams.get('state'));
+        } catch (e) {
+          logger.warn('DAEMON', 'Loomy 微信回调无效：{err}', { err: e.message });
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        return res.end(renderLoomyWechatCallback());
+      }
       const denied = rejectForeignRequest(req.headers, host, url.pathname);
       if (denied) {
         logger.warn('DAEMON', '拒绝请求 {method} {path}:{denied}(Host={host} Origin={origin})', { method: req.method, path: url.pathname, denied, host: req.headers.host || '', origin: req.headers.origin || '' });

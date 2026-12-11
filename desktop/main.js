@@ -7,6 +7,17 @@
  *   - 打包后从 resources/creditdaddy 加载服务端；开发时（electron desktop/）直接用仓库源码
  */
 const { app, BrowserWindow, Tray, Menu, nativeImage, nativeTheme, shell, Notification, dialog, ipcMain, session, safeStorage, net } = require('electron');
+
+// 常驻轻量化（issue #77）：GPU 合成进程与音/视频 utility 进程对托盘常驻和静态面板都不必要。
+// 必须在 app ready 之前调用，daemon/自动领取/网络服务均不受影响；网络服务刻意留在独立进程。
+// macOS 的 app.disableHardwareAcceleration 不可用，按平台守卫。
+if (process.platform === 'win32' && typeof app.disableHardwareAcceleration === 'function') {
+  app.disableHardwareAcceleration();
+}
+if (typeof app.commandLine?.appendSwitch === 'function') {
+  app.commandLine.appendSwitch('disable-features', 'AudioServiceOutOfProcess,VideoCaptureService');
+}
+
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
@@ -29,6 +40,7 @@ let daemonMod = null;
 let buildInfo = null;      // #21 构建身份数据（打包产物才有；本地 dev 无 build.json → null，更新判定只按 semver）
 let cookieSitesLib = null;  // 通用 cookie 站点配置/收割（issue #23）
 let buildInfoLib = null;   // src/buildInfo.js 模块引用（loadBuildInfo / isNewerRebuild）
+let authCallbackPageLib = null;  // src/authCallbackPage.js 统一授权回调 SVG 页模板
 // 桌面壳 i18n:与内置 daemon 共用同一个 src/i18n.js 模块实例(同进程)——面板在
 // 「语言」里切换后经 daemon 的 setLocale 直接生效;托盘等本壳 UI 串在重建时按当前语言渲染。
 // 模块未加载前 Tt 原样返回中文 key(i18n 的约定),托盘最先创建时不受影响。
@@ -37,7 +49,34 @@ const Tt = (text, vars) => (I18N ? I18N.t(text, vars) : text);
 let hideHintShown = false;
 let mainHiddenToTray = false;   // 主窗是否被用户主动收进托盘（区分于子窗关闭的级联隐藏）
 let childClosingAt = 0;         // 最近一次登录子窗 close 的时间戳：主窗 close 落在其后 1.5s 内视为级联而非用户点 X
+let hideRecycleTimer = null;    // 托盘轻量化：面板隐藏后的渲染进程回收定时器（默认 10 分钟）
+let trayRendererRecycle = true; // 托盘时回收面板渲染进程（面板设置→通用，缺省开；只作用于桌面壳）
+let openLoginWindows = 0;       // 在途的登录 / 扫码子窗数：有子窗开着时不回收面板渲染进程（回收会把扫码握手打断）
 let lastSummary = '';
+// Loomy 2.0 微信扫码登录：官网回调页靠 window.opener.postMessage 把 code/state 交回
+// 面板（见 10Router 同款协议考古）。一旦把扫码页丢给系统浏览器，opener 就断了，
+// 回调页永远停在「正在确认微信身份…」（2026-12-09 用户实测）。授权 URL 必须在
+// Electron 内开子窗保留 opener；其它外链照旧 shell.openExternal。
+// 微信回调落 Loomy 官网域（redirect_uri 锁死），另有回环兜底页由系统浏览器接住。
+const LOOMY_WECHAT_QR_HOST = 'open.weixin.qq.com';
+const LOOMY_WECHAT_QR_PATH = '/connect/qrconnect';
+const LOOMY_WECHAT_CALLBACK_HOST = 'loomy.xunfei.cn';
+const LOOMY_WECHAT_CALLBACK_PATH = '/oauth/wechat/callback';
+const isLoomyWechatQr = (u) => {
+  try { const p = new URL(String(u)); return p.protocol === 'https:' && p.hostname === LOOMY_WECHAT_QR_HOST && p.pathname === LOOMY_WECHAT_QR_PATH && p.search.length > 1; } catch { return false; }
+};
+/** 官网回调页 postMessage 的目标 origin 写死为官网自身，而 CD 面板在 127.0.0.1，
+ *  浏览器会按 origin 不匹配直接丢消息。改由主进程在子窗导航到回调 URL 时取 code/state。 */
+const loomyWechatCallback = (u) => {
+  try {
+    const p = new URL(String(u));
+    if (p.protocol !== 'https:' || p.hostname !== LOOMY_WECHAT_CALLBACK_HOST || p.pathname !== LOOMY_WECHAT_CALLBACK_PATH) return null;
+    const code = p.searchParams.get('code'), state = p.searchParams.get('state');
+    if (!code || !/^[\x21-\x7e]{1,1024}$/.test(code) || !state || !/^[a-f0-9]{48}$/.test(state)) return null;
+    if ([...p.searchParams.keys()].some((k) => k !== 'code' && k !== 'state')) return null;
+    return { code, state };
+  } catch { return null; }
+};
 const DEFAULT_HOMEPAGE = 'https://github.com/techysy/CreditDaddy';
 let daemonInfo = { version: app.getVersion(), dataDir: '', homepage: DEFAULT_HOMEPAGE };
 let updateState = { available: null, downloaded: null, fallback: null };
@@ -137,6 +176,7 @@ async function boot() {
     }
     // 局域网网关：设置开启后绑定 0.0.0.0（面板访问密码开启时才建议，/gateway/* 数据面有自己的密钥）
     const bootSettings = await store.loadSettings();
+    trayRendererRecycle = bootSettings.trayRendererRecycle !== false;  // 缺省开=隐藏 10 分钟后回收面板进程
     const anyLan = bootSettings.zcodeGatewayLan === true
       || bootSettings.minimaxGatewayLan === true
       || bootSettings.traeGatewayLan === true;
@@ -172,6 +212,7 @@ async function boot() {
       buildInfo = buildInfoLib.loadBuildInfo(serverRoot);
     } catch { buildInfo = null; }
     try { cookieSitesLib = await load('src/cookieSites.js'); } catch { cookieSitesLib = null; }
+    try { authCallbackPageLib = await load('src/authCallbackPage.js'); } catch { authCallbackPageLib = null; }
     checkin.startScheduler();
     // CrowLLM 钱包 JWT 自动续期（14 分钟一轮，会话槽静默重登）——依赖 cookieSitesLib
     // 与 daemon 就绪，失败静默（推卡轮快照兜底）
@@ -181,7 +222,14 @@ async function boot() {
       let localeDebounce = null;
       fs.watch(path.join(store.dataDir(), 'settings.json'), () => {
         clearTimeout(localeDebounce);
-        localeDebounce = setTimeout(() => refreshTrayMenu(), 400);
+        localeDebounce = setTimeout(async () => {
+          refreshTrayMenu();
+          // 轻量化开关改动即时生效：关→撤销待回收计时器；开→若面板正收在托盘则重新计时
+          const s = await readTrayRecycleSetting();
+          trayRendererRecycle = s;
+          if (!s) cancelHideRecycle();
+          else if (mainHiddenToTray && win && !win.isDestroyed() && !win.isVisible()) scheduleHideRecycle();
+        }, 400);
       });
     } catch { /* watcher 失败不影响功能,托盘在下一次状态变化时仍会重建 */ }
   } catch (err) {
@@ -273,6 +321,15 @@ async function readUpdateSilentSetting() {
     const store = await loadServerModule('src/store.js');
     const s = await store.loadSettings();
     return s.updateSilentDownload !== false;
+  } catch { return true; }
+}
+
+/** 读面板设置里的「托盘时回收面板渲染进程」开关；读取失败一律按 true（现状=省内存）。 */
+async function readTrayRecycleSetting() {
+  try {
+    const store = await loadServerModule('src/store.js');
+    const s = await store.loadSettings();
+    return s.trayRendererRecycle !== false;
   } catch { return true; }
 }
 
@@ -911,6 +968,37 @@ async function openIncognitoWindow(url, { persistKey, browse = false } = {}) {
     });
   };
   authWin.setMenuBarVisibility(false);
+  // Loomy 微信扫码：官网回调页的 postMessage 目标 origin 写死成官网，送不到 127.0.0.1
+  // 面板。主进程直接在授权窗导航到回调 URL 时取 code/state，推给面板并替换完成页。
+  // 只认官网 host/path + 48hex state + 单份 code/state，绝不处理其它回调。
+  const deliverLoomyWechat = (navUrl) => {
+    const hit = loomyWechatCallback(navUrl);
+    if (!hit || !win || win.isDestroyed()) return false;
+    win.webContents.send('loomy:wechat-binding', hit);
+    // 同步写一份给 daemon：面板「查看扫码状态」兜底读的是 daemon 进程内的 receivedCodes，
+    // 不写的话内置窗这条路它永远查不到（面板漏收 IPC 时用户只能重扫）。回环兜底路由只认
+    // 已登记的 state，失败就算了——主路径已经推给面板。
+    fetch(panelUrl() + 'oauth/wechat/callback?code=' + encodeURIComponent(hit.code) + '&state=' + encodeURIComponent(hit.state)).catch(() => {});
+    // 完成页走项目统一模板（src/authCallbackPage.js 的 72×72 内联 SVG 圆徽），
+    // 别再自己画一个字符 ✓——同一套成功页在不同产品线里长得不一样。
+    const title = Tt('微信授权已完成，CreditDaddy 正在自动完成登录，请回到面板查看结果。');
+    const body = Tt('本窗口可以关闭了');
+    const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const html = authCallbackPageLib && typeof authCallbackPageLib.renderAuthCallbackPage === 'function'
+      ? authCallbackPageLib.renderAuthCallbackPage({ pageTitle: Tt('Loomy 微信扫码'), heading: title, body, ok: true })
+      : ('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CreditDaddy</title>'
+        + '<body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#fafafa;font-family:system-ui,-apple-system,\'Segoe UI\',sans-serif">'
+        + '<div style="text-align:center;padding:36px 44px;background:#fff;border:1px solid #e5e7eb;border-radius:16px;box-shadow:0 8px 30px rgba(0,0,0,.06)">'
+        + '<svg width="72" height="72" viewBox="0 0 72 72" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="36" cy="36" r="34" fill="#22c55e"/><path d="M22 37.5 31.5 47 50 27" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        + '<p style="margin:18px 0 6px;font-size:17px;font-weight:600;color:#111827">' + esc(title) + '</p>'
+        + '<p style="margin:0;font-size:14px;color:#6b7280">' + esc(body) + '</p></div></body>');
+    authWin.webContents.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+    return true;
+  };
+  authWin.webContents.on('will-navigate', (e, navUrl) => {
+    if (deliverLoomyWechat(navUrl)) e.preventDefault();
+  });
+  authWin.webContents.on('did-navigate', (_e, navUrl) => { deliverLoomyWechat(navUrl); });
   // 浏览窗不挂凭据捕获器（密码保存询问/typed 启发式）——「仅查看页面」的语义包含
   // 「在这里输的密码不会被存进 CreditDaddy」，登录窗才捕获。
   if (!browse) attachContainerCapture(authWin.webContents);
@@ -938,11 +1026,18 @@ async function openIncognitoWindow(url, { persistKey, browse = false } = {}) {
   // 导航，原地换成「授权已完成」提示页。浏览窗例外：它不是授权流程，deep link 必须
   // 交给系统协议处理器；失败时明确告诉用户「该链接将拉起客户端」，不能伪装授权成功。
   const authDonePage = () => {
-    authWin.webContents.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(
-      '<body style="font-family:system-ui,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f6f7f9">'
-      + '<div style="text-align:center"><div style="font-size:44px;color:#16a34a">✓</div>'
-      + '<div style="font-size:15px;color:#333;margin-top:8px">' + Tt('授权已完成，回到 CreditDaddy 即可') + '</div>'
-      + '<div style="font-size:12px;color:#999;margin-top:6px">' + Tt('本窗口可以关闭了') + '</div></div></body>'));
+    const title = Tt('授权已完成，回到 CreditDaddy 即可');
+    const body = Tt('本窗口可以关闭了');
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const html = authCallbackPageLib && typeof authCallbackPageLib.renderAuthCallbackPage === 'function'
+      ? authCallbackPageLib.renderAuthCallbackPage({ pageTitle: 'CreditDaddy', heading: title, body, ok: true })
+      : ('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CreditDaddy</title>'
+        + '<body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#fafafa;font-family:system-ui,-apple-system,\'Segoe UI\',sans-serif">'
+        + '<div style="text-align:center;padding:36px 44px;background:#fff;border:1px solid #e5e7eb;border-radius:16px;box-shadow:0 8px 30px rgba(0,0,0,.06)">'
+        + '<svg width="72" height="72" viewBox="0 0 72 72" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="36" cy="36" r="34" fill="#22c55e"/><path d="M22 37.5 31.5 47 50 27" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        + '<p style="margin:18px 0 6px;font-size:17px;font-weight:600;color:#111827">' + esc(title) + '</p>'
+        + '<p style="margin:0;font-size:14px;color:#6b7280">' + esc(body) + '</p></div></body>');
+    authWin.webContents.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
   };
   const browseLinkPage = (navUrl, launched) => {
     const safeUrl = String(navUrl || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1005,6 +1100,13 @@ async function openIncognitoWindow(url, { persistKey, browse = false } = {}) {
     }
   });
   guardMainAfterClose(authWin);
+  // 登录 / 扫码子窗开着期间不回收面板渲染进程（scheduleHideRecycle 读这个计数）：
+  // 渲染进程销毁后，扫码回调截获的 code 推不回面板，在途的握手直接作废。
+  // 浏览窗（browse）不需要面板在场，不计数。
+  if (!browse) {
+    openLoginWindows++;
+    authWin.on('closed', () => { openLoginWindows = Math.max(0, openLoginWindows - 1); });
+  }
   // 登录窗口按目标站点登记收割器(#23 通用 cookie 捕获;Qoder 维持专属通道)
   // （cookieSite 已在开窗前计算：捕获窗的出口代理也按它显式设置）
   // 浏览窗（browse）不收割——「仅查看页面」承诺了在里面登录不会被收割进账号库；
@@ -1922,6 +2024,12 @@ function registerAuthWindowIpc() {
     if (!/^https:\/\//i.test(String(url || ''))) return;
     try { shell.openExternal(String(url)); } catch {}
   });
+  // 打开微信扫码页（Loomy 2.0）：用内置授权窗保留 opener，并被主进程拦截回调 URL。
+  ipcMain.handle('loomy-wechat-qr-open', async (_e, url) => {
+    if (!isLoomyWechatQr(url)) return { ok: false, error: Tt('微信扫码地址无效') };
+    try { await openIncognitoWindow(String(url)); return { ok: true }; }
+    catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+  });
   // 唤起小窗显示更新日志摘要（任何入口统一走 openChangelogBrief；IPC 只注册一次）
   ipcMain.handle('open-changelog-brief', () => openChangelogBrief());
   ipcMain.handle('open-auth-window', async (_e, url, opts) => {
@@ -2267,7 +2375,31 @@ function iconPath() {
   return path.join(__dirname, process.platform === 'win32' ? 'icon.ico' : 'icon.png');
 }
 
+/** 面板隐藏到托盘后延迟销毁渲染进程：只关 UI，daemon/自动领取在 main 进程里照常跑。
+ *  销毁前反复核对「still hidden + still current win」——登录子窗级联、快速开关面板都不会误伤。 */
+function cancelHideRecycle() {
+  if (hideRecycleTimer) { clearTimeout(hideRecycleTimer); hideRecycleTimer = null; }
+}
+
+function scheduleHideRecycle() {
+  cancelHideRecycle();
+  if (!trayRendererRecycle || quitting) return;
+  hideRecycleTimer = setTimeout(() => {
+    hideRecycleTimer = null;
+    // 有登录 / 扫码子窗开着：跳过本轮。面板渲染进程销毁后，Loomy 微信扫码回调截获的
+    // code/state 推不回面板（deliverLoomyWechat 见 win 已销毁就放弃），在途握手作废。
+    // 下次面板再收进托盘时重新计时。
+    if (openLoginWindows > 0) return;
+    try {
+      const target = win;
+      if (target && !target.isDestroyed() && !target.isVisible() && mainHiddenToTray) target.destroy();
+      // destroy() 触发 closed → win=null；下次托盘/second-instance 点击经 showWin() 自动重建
+    } catch { /* ignore */ }
+  }, 10 * 60 * 1000);
+}
+
 function createWindow() {
+  cancelHideRecycle();   // 重建时旧计时器必须作废，避免刚开的面板被上一轮定时器误杀
   win = new BrowserWindow({
     width: 1180,
     height: 820,
@@ -2286,7 +2418,9 @@ function createWindow() {
   });
   win.loadURL(panelUrl());
   attachShellContextMenu(win);   // 仅复制/粘贴/全选；主窗不注册为容器（见密码管理段注释）
-  // 只把 https 外链交给系统浏览器打开，其他 scheme 一律不放行
+  // 只把 https 外链交给系统浏览器打开，其他 scheme 一律不放行。
+  // Loomy 微信扫码例外：必须在 Electron 内开窗保留 window.opener，
+  // 让官网回调页的 postMessage({type:'loomy:wechat-binding'}) 能回到面板。
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https:\/\//i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
@@ -2311,6 +2445,7 @@ function createWindow() {
     e.preventDefault();
     mainHiddenToTray = true;   // 用户主动收进托盘：登录子窗关闭后不要把面板又弹回来
     win.hide();
+    scheduleHideRecycle();     // 托盘轻量化：10 分钟后回收面板渲染进程（设置项可关）
     if (!hideHintShown) {
       hideHintShown = true;
       notify(Tt('CreditDaddy 仍在后台运行'), Tt('已最小化到系统托盘，自动领取不会中断。单击托盘图标可重新打开面板。'));
@@ -2321,7 +2456,8 @@ function createWindow() {
 
 function showWin() {
   mainHiddenToTray = false;
-  if (!win) { createWindow(); return; }
+  cancelHideRecycle();           // 面板重新可见前撤销回收计时器
+  if (!win || win.isDestroyed()) { createWindow(); return; }
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();

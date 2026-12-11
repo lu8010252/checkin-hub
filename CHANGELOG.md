@@ -6,6 +6,69 @@
 
 ## [Unreleased]
 
+## [1.8.7] (2026-12-10)
+- **支持 Loomy 2.0 本机导入账号一键切号（1.8.7-test.25）**：`src/loomyLocal.js` 新增 Loomy 2.0 `Partitions/loomy-auth/Network/Cookies` 热读取与加密写回能力（按 Chromium 130+ `v10` AES-256-GCM + `sha256(host_key)` 绑定前缀编解码 `loomy_web_session`），本机导入时自动捕获网页会话并在切换账号时关闭客户端、同步写回 Cookies / `profile.json` / `session.enc` 且清理旧模型与头像缓存；`src/store.js` 仅向面板下发 `hasLoomyWebSession` 布尔标记（绝不外泄 Cookie 明文），`src/tenrouterAccounts.js` 同步至 10Router 时自动剥离 `loomyWebSession`，缺会话的短信直登或旧版账号切入返回 `LOOMY_NEED_WEB_SESSION` 明确引导；微信扫码登录拿到的 `loomy_web_session` 存入账号 `meta.loomyWebSession`，扫码进来的账号同样可一键切入本机客户端；同步四语 i18n 与单元测试。
+- **修复 Loomy 微信扫码回调卡在「正在确认微信身份」（1.8.7-test.25）**：根因两层——桌面壳原本把扫码页丢给系统浏览器（opener 断开），改为内置授权窗后发现官网回调页的 `postMessage` 目标 origin 写死成官网自身，发不到本地面板。最终由桌面壳直接拦截授权窗导航到官网回调 URL 的 `code/state`，经 preload IPC 推给面板。取到授权码后**自动登录**（不再要用户点「登录并导入」），完成页改用项目统一的 72×72 内联 SVG 徽章（`src/authCallbackPage.js`），换票失败按官网真实错误码分流（会话过期 / state 不匹配 / 账号操作未完成各说各的话，不再一律回「已失效」），握手 cookie 失败不销毁以便重试，失败原因落运行日志。
+- **适配 Loomy 2.0 客户端与每日手动签到（1.8.7-test.24）**：适配 Loomy 2.0（`loomy-desktop-v2`、`authProtocol: workspace`）本机数据目录 `~/.loomy`——`src/loomyLocal.js` 优先读取并 DPAPI 解密 `Cache/official-models/session.enc`（合并 `Cache/auth/profile.json` 昵称/脱敏手机与 `device-id`），同时保留旧版 `Public\Loomy\...\auth-session.json` 回退并屏蔽 2.0 写文件换号；`src/loomyClient.js` 积分查询切换为主走 `https://loomy.xunfei.cn/api/workspace/auth/points-summary`（兼容 V1 `points/records`）、模型列表优先走 `/api/v1/desktop/models`（404 回退 `/models`），并新增 `checkinLoomy` 对接 `POST /api/workspace/points/daily-check-in`（状态门控、+5,000 每日积分、人机安全验证提示）；在 `providers.js`、`checkin.js` 与 `panel.html`（`CHECKIN_PRODUCTS`）接入 Loomy 每日自动/手动签到，同步四语 i18n 词典并补齐 2.0 回归单元测试。
+
+- **统一登录成功页 SVG 样式与 LobsterAI 邀请码快捷复制（1.8.7-test.23）**：新增公共模板 `src/authCallbackPage.js`，将 `lobsteraiAuth.js`（替换原纯文本 `LobsterAI ✓` 页）、`meooAuth.js`、`antigravityAuth.js`、`traeAuth.js` 及桌面壳 `desktop/main.js` 的 `authDonePage` 全部统一为项目现有的 72×72 内联 SVG 圆徽卡片样式（成功绿勾 / 异常琥珀感叹号，支持多语言并补齐回归单测）；同时在「添加账号 → 浏览器登录（LobsterAI）」弹窗内增加专属邀请码（`tjFw3Y`、`k9lGBg`）一键复制按钮及四语词条。
+
+- **仪表盘「有效套餐 + 进度条」统一置顶（1.8.7-test.22）**：将 Antigravity、Loomy、mirasim、ZCode 的「有效套餐 N / M」与绿色 `.meter` 进度条统一调整为卡片首行置顶，与 QwenWork 及每日签到产品卡片保持一致的视觉基线。
+
+- **仪表盘「有效套餐」统一加装进度条（1.8.7-test.21）**：将仪表盘产品卡的「有效套餐 N / M」收口为统一 `activePlanRow` 辅助渲染，为 Antigravity、Loomy、mirasim、ZCode 及通用兜底卡片的「有效套餐」行均补齐与 QwenWork 同款的绿色 `.meter` 进度条。
+
+- **修复仪表盘 Antigravity 卡片错误显示「活动领取」提示**：此前 `prodCardHtml` 的 `else` 兜底分支把所有无签到产品都按 ZCode 渲染，导致主页 `Antigravity` 卡片副标题错显示为「活动领取 / 手动领取，或在标签页开自动…」，且产品页顶部也显示「剩余积分 -」。现为 `antigravity` 增设专属分支（展示「额度体系：5h / 每周窗口百分比」+「有效套餐」）、将 `antigravity` 纳入 `CREDIT_VIEWS`（产品页顶部统一显示「有效套餐」）、把 ZCode 的「活动领取」收口到 `p.id === 'zcode'` 分支，并补齐四语词条与 DOM 桩回归断言。
+
+- **Meoo 积分不再显示「最早 9999-12-31 到期」**：12-07 用户截图里 380***392 账号行挂着这个假到期日——上游 `/api/mc/entitlement/get` 对不过期的积分笔回 `9999-12-31` 占位，源头 `flattenGrants` 把它当真日期带进快照，面板账号行再取「最早一笔」就露出来了。现在源头把 `year≥9000` 的占位日期归一成 `null`（不过期），`quota.parts`、daemon 快照、额度卡都不再带 9999；展示侧对存量 `meta.meooGrants` 快照再挡一层，过滤后没有真实到期日就不显示该细节。
+
+- **备份与反重力整合 + 本地导出/云备份格式互通（1.8.7-test.19）**：整合 `build/1.8.7-test.18`（WebDAV 备份恢复、备份页签本地文件入口、备份净化与跨机状态重绑、口令本机记忆）与 `feat/antigravity-usage-ring`（Antigravity 环形百分比与三态配色、自定义安装目录独立弹窗常驻显示），并摘取 PR #80 的文件格式互通——`src/transfer.js` 的 `OWN_FORMATS` 补入 `creditdaddy-backup` 使本地导入可直接识别备份文件（来源标为 `creditdaddy`），`src/webdavBackup.js` 的 `applyBackup` 兼容 `creditdaddy-accounts` / `qoderdaddy-accounts` 迁移导出文件（仅合并账号，不改设置与状态）。
+
+- **设置弹窗「自定义安装目录」输入框常驻显示修复**：此前 `#cfg-client-dirs-field` 挂有 `hidden` 渐进隐藏，但 `.field { display: flex; }` 优先级高于浏览器原生 `[hidden]` 导致空白。现改由设置面板「配置安装目录」入口打开独立弹窗 `#m-client-dirs` 直接渲染全部 13 条产品目录输入框（保留产品页「未安装」入口点击后定位聚焦）。
+
+- **Antigravity 额度卡环形百分比布局与配色优化**：桶卡改为左右双区 Flex 排版（左侧上下两行展示「模型·周期 + 重置时间」，右侧居中展示「18px SVG 圆环 + 等宽百分比」）；三态配色规则为 ≥70% 绿色（`--ok`）、0%<额度<70% 橙色（`--warn`）、0% 整体置灰，1 小时内临近重置高亮绿色。
+
+- **WebDAV 备份页签补齐本地文件入口与口令本机记忆（1.8.7-test.18）**：设置 →「备份与恢复」页签此前只有 WebDAV 云备份，本地加密文件的导出 / 导入还得绕回仪表盘工具栏；现在页签顶部直接提供「导出到文件 / 从文件导入」，复用同一套导出弹窗与文件选择导入链路。账号导入 / 导出、WebDAV 备份 / 恢复的加密口令现可勾选「记住口令（本机保存，下次自动回填）」，默认勾选，随机密钥混淆后仅存本机 localStorage，不上传、不落日志；未勾选时不保存，清空密码框即不再预填。保留本地主线已合的备份净化（剥 Trae 私钥 / AutoClaw 轮换 RT）与跨机签到状态按新账号 ID 重绑，不回退。四语词条与 CHANGELOG 同步，回归用例覆盖页签入口与四语一致性。
+
+- **Antigravity 重置时间挪桶卡右上角 + 整卡再收紧（test.17）**：12-04 用户反馈「收紧一点，重置时间可以显示在右上角」。桶卡改相对定位，重置行绝对定位到右上角小字（9px、灰字、超宽省略、完整时间进悬停），底部整行省掉；桶卡内边距/行距再压一档（padding 6/8/7→5/8/6、大字 16→15px、水位条 5→4px、桶间距 6→5px、账号卡 padding 10/12→9/11），高度明显下降。四态兜底文案与「每桶必有重置行」不变；DOM 桩钉右上角绝对定位与 15px/4px 收紧口径。
+
+- **Antigravity 额度桶重置行每桶必有，0% 不再空着（test.16）**：12-04 用户截图反馈「0% 拿不到多久重置吗，怎么没眼显示」——.ai 账号只有 Gemini·5h 一个真桶（API 未回重置时间），其余 0% 都是上游没返回该窗口的占位桶，下方全是空白。现在重置行固定渲染、按四种情况兜底：被族零传染的桶显「随每周窗口重置恢复」（恢复时间进悬停）；有 resetAt 显正常倒计时；不限量桶（无 resetAt 且满额）显「不限量」；其余显「暂无重置信息」灰字——绝不留白。四语补 3 词条（随每周窗口重置恢复/暂无重置信息/不限量），DOM 桩钉「每桶必有重置行 + 被传染桶文案」。
+
+- **Antigravity 额度卡三收紧：族零传染 + 大字统一黑 + 卡片瘦身（test.15）**：12-04 用户截图三反馈一次改齐。①每周窗口真 0（数据在、值为 0）时同族（Gemini / Claude·GPT）5h 滚动桶强制显示 0%——每周池耗尽时 5h 有余量也用不了，被传染的桶不再残留自己的重置倒计时（避免「0% · 2 小时后重置」误导），归零原因看同族另一桶的重置时间；缺桶占位（上游没返回）不算真 0、不传染。②百分比大字不再绿/黄/红上色，统一正文黑，颜色只留给水位条三档。③整卡收紧：卡内边距/行距/字号各压一档（大字 21px→16px、水位条 7px→5px、卡 padding 12/14→10/12、桶间距 8→6px），两列布局不变。DOM 桩加 ag-mid 中段档账号钉「大字黑、水位条仍三档」，ag-ai 数据改成截图实况（每周 0 → 5h 传染 0）。
+
+- **Antigravity 账号卡真两列——auto-fill 数学放不下改固定 2 列（test.14）**：test.13 把账号卡最小宽压到 540px 后实测仍是单列——`repeat(auto-fill, minmax(540px,1fr))` 在 1120px 内容区里数学上放不下两张（540×2+gap>可用宽），网格永远塌成一列，用户看到的就是「还是单行」。现在改为 `repeat(2, minmax(0,1fr))` 硬两列并排（≤900px 窄窗降级单列），卡内四桶 2×2 与呼吸灯/Pro/三档配色、缺桶补 0% 全不变；DOM 桩断言钉死硬两列与降级点。
+
+- **Antigravity 账号卡恢复双列（test.13）**：test.12 桶内已是 2×2，但账号卡最小宽 560px 在面板 1120px 内容区里放不下两张（还要算 padding/gap），实测仍是单列竖排。把账号卡最小宽压到 540px，两张卡稳稳并排一行，桶内 2×2 与呼吸灯/Pro/三档配色、缺桶补 0% 全不变。
+
+- **Antigravity 额度卡定稿 2×2 布局（test.12）**：按用户实测反馈改回 2×2——账号卡两列并排（560px 起），每张卡内四个桶也排 2×2，同系列的 5h + 每周同排（Gemini 一行、Claude·GPT 一行）；呼吸灯凭据、Pro 档位牌、绿/黄/红大字与粗条、缺桶补 0% 全部保留。DOM 桩钉账号两列与桶 2×2 规则。
+
+- **Antigravity 账号行补 Pro 档位徽标（test.11）**：官方客户端账号名旁有描边圆角的「Pro」档位牌，CD 照此补上——额度查询首次从 loadCodeAssist 解析出的 tier 已落账号 meta，这次只在 publicAccount 对 antigravity 下发 `agTier`（其余 meta 不外泄），面板按官方样式画描边小徽标，未解析到就不显示。DOM 桩钉 Pro 有/无两态，smoke 用例钉 publicAccount 的产品线门禁。
+
+- **Antigravity 凭据状态改呼吸灯 + 缺桶补 0%（test.10）**：test.9 的「凭据有效 · 自动续期」静态徽标改成面板既有的 `.dot.on.pulse` 呼吸灯小圆点（告警时按主题琥珀/红色脉冲，完整说明进悬停），沿用现有动画不另起样式。额度窗口若上游没返回（截图里 .ai 缺 Claude·GPT·5h），按四个固定窗口槽位补 0% 占位小卡，保持每行四块齐整；DOM 桩加缺桶账号验证 0% 占位与呼吸灯分支，四语补一条占位提示词条。
+
+- **Antigravity 额度卡左列压窄并融入面板视觉语言（test.9）**：test.8 的左侧账号信息占约 1/4，显得头重脚轻。现在账号名 + 凭据状态 pill 收进标题行，邮箱只留一行小字，刷新/删除按钮收窄；省下的宽度全给右侧四个桶卡。桶卡配色改用面板现行的 `--tertiary` / `--warn` / `--ok` / `--err` 变量与既有圆角、字号、间距，暗色模式和狂野派主题自动跟着走，不再另成一套观感。DOM 桩核对左列宽度规则、凭据 pill 与主题变量，四语词典不变。
+
+- **常驻轻量化模式（issue #77）**：托盘常驻时此前 GPU 合成进程、音视频 utility 进程和收进托盘后一直活着的面板渲染进程合计占掉大几百 MB 私有内存。现在桌面壳启动前固定禁用硬件加速并把音视频服务合进主进程（网络服务刻意保持独立，daemon 崩溃隔离不动）；面板收进托盘 10 分钟后自动销毁渲染进程，后台自动领取不受影响，下次点托盘自动重建。新增「设置 → 通用 → 常驻轻量化 → 托盘时回收面板渲染进程」开关（默认开，四语文案齐备），关掉即进程常驻、重开更快；daemon 设置接口即时热生效，NAS/纯浏览器不显示该开关。专项回归 4 用例 + 面板启动桩钉住开关显隐/落盘/重建，网络服务合并被反向断言禁止。
+
+- **Antigravity 同一授权码重复消费不再报 invalid_grant**：浏览器自动回调已经换票、用户又把同一回调粘回来（或反过来）时，Google token 端点第二次必回 400 `invalid_grant`；进程内记下已成功换票的 code，重复到达直接回「已完成登录」终态，不再二次打换票端点，daemon/面板也不再弹红色授权失败。
+
+- **Antigravity 图标换成官方 A 标 + 清理旧失败提示**：导航按钮此前仍是手写紫色星形 SVG，`prodIcons.json` 里新加的官方 A 图标根本没被引用，所以 test.2 之后截图里依然显示占位星；现在导航 `<img>` 直接使用官方图标，并加逐字一致性回归钉住三处资源。另修掉授权弹窗的旧红字残留：重新发起授权或粘贴回调时先清空 `dev-status`，不再把上一次 HTTP 400 的错误挂在成功流程上。本地测试包 1.8.7-test.5。
+
+- **Antigravity 自动回调换票也走代理兜底**：此前只有「粘贴回调」用 `fetchJsonRace`（直连 + 面板代理 / `HTTPS_PROXY`），浏览器自动回调路径却把旧的直连 `postForm` 当默认 `fetchImpl` 传进 `exchangeCode`，代理永不出场——浏览器显示「授权成功」、回调也确实打到本机，但 CD 换票仍报 `fetch failed`，面板账号计数停在 0。现在自动回调、粘贴回调、token 续期三条路径统一走代理兜底；新增一条「直连失败也能换票入库」的回归用例，反向验证去掉修复必红。本地测试包 1.8.7-test.4。
+
+- **Antigravity 额度按独立窗口桶逐行展示**：产品卡此前把 5 小时/每周等多个桶压成一条「剩余 27%」和一条分段条，桶名只在悬停提示里，和 10Router 的分窗口卡对不上。现在反重力卡的每个桶单独一行（名称 + 剩余百分比 + 重置倒计时 + 三档水位条），零余额桶照样显示。
+
+- **Antigravity 图标换官方 A 标 + 额度组合桶修复**：图标改用 10R 现成的 Antigravity 官方蓝紫渐变 A 标（不是 Google G）。额度读不到（「项目 ID 读不到」）按 10R #98 修正：消费级账号 loadCodeAssist 本来就不返回 cloudaicompanionProject，固定用官方共享哨兵 `aicode-consumers` 作为 project，不再误报重登；daily-host 的 quota summary 只回 Claude/GPT 组时，从 `retrieveUserQuota` 把 gemini-* 逐模型桶按最保守剩余聚合成 Gemini Models 5h/每周两行（组合桶，10R 2026-12-01 口径）；额度请求统一走 fetchJsonRace（代理生效）。新增 2 用例钉住组合桶聚合与共享项目，专项 11/11 绿。
+
+- **Antigravity 粘贴回调兜底 + 换票走代理**：浏览器里授权成功但面板报「授权失败: fetch failed」的场景，根因是 CD 直连 `oauth2.googleapis.com` 换票失败（浏览器能通、守护进程直连不通）。现在 Google 换票 / userinfo 统一走 `fetchJsonRace`（面板代理配置或 `HTTPS_PROXY` 生效），并在浏览器登录窗加「粘贴授权回调地址」入口：把浏览器地址栏的 `localhost/callback?code=...&state=...` 整条粘回面板，服务端用同款 redirect_uri 换票并按 uid 去重入库；也支持只粘 code（state 校验在有多条存活会话时生效）。9 个专项用例全绿（含粘贴成功 / state 错配拒绝）。
+- **Antigravity 浏览器登录修正**：Google 账号页拒绝 CreditDaddy 内置容器窗的旧版 Chromium 指纹（「系统不再支持您的浏览器」），且持久化会话槽仍是同一容器窗、换槽也无效。此线固定走系统浏览器，隐藏 Google 会话槽选择，并把提示文案改为「系统浏览器打开 / 内置容器窗会被 Google 拒绝」；登录链接二次点击同样强制系统浏览器。
+- **Antigravity（反重力）独立登录查额度**：新增独立产品线，面板「添加账号 → 浏览器登录 → Antigravity」走 Google 官方 OAuth 授权码流（复用 10Router 的公开客户端 ID 与 scope，本机回环回调 + state 绑定），只把凭据存进 CreditDaddy 本机账号库；额度读 `retrieveUserQuotaSummary`（daily → sandbox → prod，10R 同款顺序）的 5 小时 / 每周双窗口百分比，summary 不可用时回落逐模型配额，401 自动 refresh 并回写。不签到、不切客户端、**不进 10Router 同步映射**，专门用来查看你自己的号，完全避开 10R 登录测试导致封号的风险。回归 8 用例（授权 URL / 回调 CSRF / 双窗口解析 / 401 续期 / 10R 隔离红线）全绿，四语词典 + 面板冒烟通过。
+本版主题:**WebDAV 备份与恢复——账号 / 可迁移设置 / 签到状态一键加密上云,多平台快速导入导出（方案移植自 FlClash 的 DAV 实现）**.
+Theme: **WebDAV backup & restore — one-click encrypted off-box backup of accounts / portable settings / check-in state for fast multi-platform import & export (ported from FlClash's DAV implementation)**.
+
+- **WebDAV 备份与恢复**:设置新增「备份与恢复」页签——连接坚果云 / InfiniCloud / 群晖等标准 WebDAV（Basic 认证,服务端 401 回 Digest challenge 时自适应换 Digest MD5）。备份 = 全部账号（含凭据）+ 可迁移设置白名单（locale / autoCheckin / checkinIntervalMin / updateSilentDownload / autoclawInviteDefault）+ 签到状态,打包成加密信封上传远端 `/creditdaddy/<文件名>`;一律复用 transfer.js 的 scrypt + AES-256-GCM 信封（与文件导出同强度）,口令必填、绝不保存、绝不落日志——遗失口令远端备份无法解开。恢复走 parseImport → importAccounts 既有合并逻辑（同 token/uid 去重续期,本地多出的账号不删除）,恢复完成后自动重同步签到调度器（与 PUT /api/settings 同口径）;panelKey / 客户端安装目录 / WebDAV 配置等本机属性不随备份迁移。传输层 src/webdav.js 零依赖（Node 原生 http/https）:OPTIONS 探活 / MKCOL 建目录（405 视为已存在）/ PUT / GET、手动跟随重定向（PUT 保持 PUT）,跨源重定向绝不转发凭据。面板口令不回显（只回 hasPassword）,日志不落口令与 token。回归:新增 test/webdav.test.js 13 用例（传输层认证/重定向/跨源凭据、备份构建、端到端备份恢复合并、daemon 路由校验、面板页签在场、四语词条一致）,全量 745 项通过。
+
+- **AutoClaw 国内版刷新后不再被判成国际号（issue #78）**：国内短信号 access 过期后由 CD 代刷（签到链或额度轮），刷新完就开始稳定报 `[401] Invalid token` 并进 `refresh failed` 循环（用户实测连续 4 天）。根因是上游账号面**出签令牌的家族前缀跟随请求体的 `source_id`**——发 `'agent'` 出 `agentaccess_token`/`agentrefresh_token`（CN 家族），发 `'autoclaw'` 出 `autoclaw*`（intl 家族）；而 CD 判归属区域恰恰按同一前缀认（`agent*` = CN）。此前 `autoclawPost` 与每日签到对所有区域都发常量 `'autoclaw'`，于是 CN 号刷新一次就被铸成 intl 家族 → 判成国际号 → 请求打到国际域 → 该域不认国内令牌 → 401 → 网关重试 3 次后锁号 2 分钟 → 循环。现在 `source_id` 跟随区域：CN 发 `'agent'`、国际发 `'autoclaw'`（解不出区域时按国际兜底，绝不猜成 agent），三处调用点统一（账号面 POST、每日签到 task-complete、邀请码绑定）。2026-12-07 实测同一枚 CN refresh_token、同 host、同 device_id，只换请求体 `source_id` 即可复现两种出签家族。⚠ **已落库的 `autoclaw*` 污染令牌需要重新刷新一次才会回到 `agent*` 家族**（CD 侧等下一轮到期代刷或手动刷新额度即可，10Router 侧同改后同理）。两仓同改（10Router `open-sse/shared/autoclaw/client.js` 同两处）。回归：`test/autoclaw.test.js` +3 例（source_id 纯函数与出签家族自洽 / CN 刷新两跳都发 agent / 国际号维持 autoclaw），签到与绑定两处既有断言按新口径钉，专项 71/71、全量串行 733/733；反向验证把修复改回常量即 4 条用例转红。
+
 ## [1.8.6] (2026-11-30)
 
 本版主题:**ZCode 账号接入 10Router 连接同步（三渠道分流：国内 plan JWT → zcode-cn / 国际 coding-plan API key → glm / bigmodel 明确跳过不硬推，凭据罐绝不随载荷出本机）+ AutoClaw 额度卡补齐逐包到期 + AutoClaw 邀请码推荐池填码上线（推荐只对国内版账号）+ npm dual-use 双用途声明随每版必带 + CI 矩阵升 Node 22（quwork/tenrouter 沙盒用例要 node:sqlite）+ 更新静默下载开关（桌面版可选关）+ ZCode OS Keyring 同步 spawn 卡死修复 + 邀请池追加第三码并排除本账号自码**.

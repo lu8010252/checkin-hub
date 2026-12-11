@@ -34,6 +34,8 @@ import { startWorkbuddyLogin, pollWorkbuddyLogin } from './workbuddyAuth.js';
 import { startZcodeLogin, pollZcodeLogin } from './zcodeAuth.js';
 import { startMiniMaxLogin, pollMiniMaxLogin } from './minimaxAuth.js';
 import { startTraeLogin, pollTraeLogin } from './traeAuth.js';
+import { startAntigravityLogin, pollAntigravityLogin, completeAntigravityFromCallback } from './antigravityAuth.js';
+import { startLobsteraiLogin, pollLobsteraiLogin, submitLobsteraiCallback } from './lobsteraiAuth.js';
 import { buildAuthSnapshot } from './qwenworkApp.js';
 import { fetchUserinfo as fetchQwenworkProfile } from './qwenworkClient.js';
 
@@ -227,8 +229,38 @@ const FLOWS = {
   // trae-intl 走国际站（www.trae.ai，同协议同 client_id，#99 10R 侧全链验证）
   trae: { start: startTraeLogin, poll: pollTraeLogin },
   'trae-intl': { start: startTraeLogin, poll: pollTraeLogin },
+  // Antigravity（反重力）：Google 官方授权码 + 本机回环回调，凭据只进 CD 不进 10R。
+  antigravity: { start: startAntigravityLogin, poll: pollAntigravityLogin },
+  // LobsterAI：门户授权码 + 本机 127.0.0.1 回调（同 Trae 骨架）；CD 不在用户电脑上时，
+  // 把浏览器停在的回调地址粘回面板（submit → /api/auth/device/callback）
+  lobsterai: { start: startLobsteraiLogin, poll: pollLobsteraiLogin, submit: (data, url) => submitLobsteraiCallback(data?.loginId, url) },
 };
 export const LOGIN_KINDS = Object.keys(FLOWS);
+
+/**
+ * 粘贴回调 URL 完成登录（当前只有 Antigravity 需要；CD 直连 Google 换票失败时的兜底）。
+ * 与pollDeviceFlow 同款入库路径（trusted + 去重），返回 { status:'ok', account, already }。
+ */
+export async function completeLoginFromCallback(provider, raw) {
+  if (provider !== 'antigravity') throw new Error(t('该产品线暂不支持粘贴回调完成登录'));
+  let result;
+  try {
+    result = await completeAntigravityFromCallback(raw);
+  } catch (e) {
+    return { status: 'failed', error: e.message };
+  }
+  if (result.status !== 'ok' || !result.input) return result;
+  if (result.input.codeAlreadyUsed) return { status: 'ok', codeAlreadyUsed: true };
+  let added;
+  try {
+    added = await addAccount(result.input, { trusted: true });
+  } catch (e) {
+    return { status: 'failed', error: e.message };
+  }
+  const { account, duplicate } = added;
+  logger.info('DEVICE', t('{kind} 粘贴回调登录成功:{name}', { kind: labelOf(provider), name: account.name || account.id }));
+  return { status: 'ok', account: publicAccount(account), already: duplicate };
+}
 const KIND_LABEL = {
   'zcode-bigmodel': 'ZCode（BigModel）',
   'zcode-zai': 'ZCode（Z.ai 国际）',
@@ -309,4 +341,18 @@ export async function pollDeviceFlow(sessionId) {
     ? t('{kind} 登录成功:账号已存在,已更新凭据({name})', { kind: labelOf(session.kind), name: account.name || account.id })
     : t('{kind} 登录成功:{name}', { kind: labelOf(session.kind), name: account.name || account.id }));
   return { status: 'ok', account: publicAccount(account), already: duplicate };
+}
+
+/**
+ * 授权码回调流的跨机兜底：把浏览器停留的回调地址交给会话（目前仅 LobsterAI 支持）。
+ * 立即让下一次 poll 不节流，面板 2s 内就能拿到结果。
+ */
+export function submitDeviceCallback(sessionId, url) {
+  const session = sessions.get(sessionId);
+  if (!session || Date.now() > session.expiresAt) throw new Error(t('登录会话不存在或已过期，请重新发起'));
+  const flow = FLOWS[session.kind];
+  if (!flow?.submit) throw new Error(t('该登录方式不支持粘贴回调地址'));
+  flow.submit(session.data, url);
+  session.nextPollAt = 0;
+  return { ok: true };
 }

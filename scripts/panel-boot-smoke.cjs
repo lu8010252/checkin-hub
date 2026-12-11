@@ -86,8 +86,13 @@ function jsonFor(url) {
   if (u.includes('/api/cookie-sites')) {
     return { sites: [
       { id: 'meoo', name: 'Meoo 秒悟', label: 'Meoo 秒悟', loginUrl: 'https://meoo.com', hint: '',
-        accounts: [{ id: 'a1', name: 'Meoo 秒悟(379***584)', quota: { total: 22983 },
-          meooGrants: { grants: [{ expireAt: '2026-11-19T00:00:00.000Z' }, { expireAt: '2026-11-21T00:00:00.000Z' }], at: NOW }, capturedAt: NOW }],
+        accounts: [
+          { id: 'a1', name: 'Meoo 秒悟(379***584)', quota: { total: 22983 },
+            meooGrants: { grants: [{ expireAt: '2026-11-19T00:00:00.000Z' }, { expireAt: '2026-11-21T00:00:00.000Z' }], at: NOW }, capturedAt: NOW },
+          // 存量快照里上游「不过期」占位 9999 不能被当真到期日（2026-12-07 用户截图）
+          { id: 'a3', name: 'Meoo 秒悟(380***392)', quota: { total: 1895 },
+            meooGrants: { grants: [{ expireAt: '9999-12-31T00:00:00.000Z' }], at: NOW }, capturedAt: NOW },
+        ],
         no10rSync: true },
       { id: 'lingxi', name: 'WPS 灵犀', label: 'WPS 灵犀', loginUrl: 'https://lingxi.kdocs.cn', hint: '',
         accounts: [{ id: 'a2', name: 'WPS 灵犀(192***197)', quota: { total: 1800 },
@@ -203,6 +208,7 @@ const flush = () => new Promise((r) => setImmediate(() => setImmediate(() => set
   try { ctx.renderFreePool(); } catch (e) { asserts.push('renderFreePool: ' + e.message); }
   const csBody = (elements.get('free-pool-body') || {})._innerHTML || '';
   check(csBody.includes('最早 2026-11-19 到期'), 'meoo 行未渲染最早到期');
+  check(!csBody.includes('9999-12-31') && !csBody.includes('最早 9999'), '9999 占位不能被渲染成到期日');
   check(csBody.includes('至 2026-12-10 到期'), 'lingxi 行未渲染最早到期');
 
   // mirasim 现行「额度」口径渲染断言（走真实加载链：/api/accounts → loadQuotas → renderProd）：
@@ -296,6 +302,52 @@ const flush = () => new Promise((r) => setImmediate(() => setImmediate(() => set
     const rc = vm.runInContext('window.__renderCount', ctx);
     check(rc <= 2, `一轮 loadQuotas 触发了 ${rc} 次全页 render（${n} 个账号）——应整批只重绘一次，逐账号 render 就是「闪动」根因`);
   } catch (e) { asserts.push('额度批次重绘断言: ' + e.message); }
+  // ── 自定义安装目录弹窗 + 设置摘要 + AutoClaw 产品线邀请预填入口 ──
+  try {
+    evalIn("state.clientInstallDirs = { loomy: 'D:\\\\Apps\\\\Loomy' }; state.accounts = []; state.status = {};");
+    vm.runInContext('fillClientDirsSummary()', ctx);
+    const sum = String((elements.get('cfg-client-dirs-summary') || {}).textContent || '');
+    check(sum.includes('1'), '设置面板自定义安装目录摘要未反映已配置数量：' + sum);
+    vm.runInContext('openClientDirsModal({ returnToSettings: true })', ctx);
+    const box = elements.get('cfg-client-dirs');
+    const dirsHtml = String((box || {})._innerHTML || '');
+    check((dirsHtml.match(/class="input cd-dir"/g) || []).length === 13,
+      '自定义安装目录弹窗输入框不是全量 13 条：' + (dirsHtml.match(/class="input cd-dir"/g) || []).length);
+    check(dirsHtml.includes('data-product="zcode"') && dirsHtml.includes('data-product="doubao"'),
+      '自定义安装目录首/末产品线输入框缺失');
+    evalIn("state.acInviteDefault = 'CN5RTLJH';");
+    vm.runInContext('syncAcInviteCfgBtn()', ctx);
+    const acBtn = elements.get('act-invite-cfg');
+    check(acBtn && String(acBtn._innerHTML || '').includes('邀请码预填') && String(acBtn.title || '').includes('CN5RTLJH'),
+      'AutoClaw 产品线工具栏「邀请码预填」按钮或摘要提示缺失');
+  } catch (e) { asserts.push('自定义安装目录弹窗/AutoClaw预填断言: ' + e.message); }
+
+  // ── 设置 → 通用：常驻轻量化开关（issue #77）必须只在桌面壳显示、默认开、写回 daemon ──
+  try {
+    sandbox.window.creditdaddy = { update: { check: async () => ({}) } };
+    evalIn("state.trayRendererRecycle = true;");
+    vm.runInContext('fillTrayRecycle()', ctx);
+    const field = elements.get('cfg-tray-recycle-field');
+    const el = elements.get('cfg-tray-recycle');
+    check(field && el && field.hidden === false, '轻量化开关区块仍是 hidden——桌面壳设置里看不到');
+    check(el && el.checked === true, '轻量化开关未按缺省 true 预选');
+    const saved = [];
+    sandbox.fetch = async (url, init) => {
+      saved.push([String(url), { ...init }]);
+      return { ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true, trayRendererRecycle: true }), text: async () => '{"ok":true}' };
+    };
+    el.checked = false;
+    for (const fn of el.listeners.change || []) await fn({ target: el });
+    check(saved.length === 1 && saved[0][0] === '/api/settings', '轻量化开关未 PUT /api/settings');
+    const init = saved[0][1] || {};
+    const sentBody = init.body ? String(init.body) : '';
+    const sentOK = (init.method === 'POST' || init.method === 'PUT') && sentBody.indexOf('"trayRendererRecycle":false') !== -1;
+    check(sentOK, '轻量化开关 PUT 未携带 trayRendererRecycle=false：' + sentBody);
+    sandbox.window.creditdaddy = undefined;
+    vm.runInContext('fillTrayRecycle()', ctx);
+    check(field.hidden === true, '非桌面壳（NAS/浏览器）仍显示轻量化开关');
+  } catch (e) { asserts.push('常驻轻量化开关断言: ' + e.message); }
+  finally { sandbox.fetch = fetchMock; }
   // ── 第二轮：模拟 daemon fail-closed（未设面板访问密码时的非本机来源一律 403）──
   // 「读不到」必须明确说出来，且**不得**再渲染成「接入 10Router」引导页/空态（用户投诉的根因）。
   // 面板里 state / tr 是顶层 const（不挂在 globalThis 上），只能在上下文内操作

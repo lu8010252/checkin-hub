@@ -18,7 +18,7 @@ import { inspectToken } from './workbuddyClient.js';
 
 export const TRANSFER_FORMAT = '10router-oauth-secure-v1';
 export const EXPORT_FORMAT = 'creditdaddy-accounts';
-const OWN_FORMATS = new Set([EXPORT_FORMAT, 'qoderdaddy-accounts']);   // 兼容更名前的 QoderDaddy 导出
+const OWN_FORMATS = new Set([EXPORT_FORMAT, 'qoderdaddy-accounts', 'creditdaddy-backup']);   // 兼容更名前的 QoderDaddy 导出与完整备份文件
 const KDF = { alg: 'scrypt', N: 16384, r: 8, p: 1, keyLen: 32 };
 
 // 10router 的提供商 ID → 本工具 provider
@@ -139,6 +139,10 @@ export function buildExportPayload(accounts, { provider, product } = {}) {
       ...(a.provider === 'quwork' && a.token ? { refreshToken: a.token } : {}),
       // AutoClaw 轮换 rt 只由 CD 持有；transfer 导出同样只能传 access，避免第三份副本互杀。
       ...(String(a.provider).startsWith('autoclaw') ? { refreshToken: null } : {}),
+      // 千问办公的 rt（ory_rt_）是单次轮换：官方客户端每小时自己换新，任一副本拿去刷新都会
+      // 顶掉另一侧（10Router 同步早已只推 access，见 ROTATING_RT_SYNC_PROVIDERS）。手动导出 /
+      // WebDAV 备份同样不能带——文件导入 10Router 后那边会拿它续期，源机客户端被强制重登。
+      ...(String(a.provider).startsWith('qwenwork') ? { refreshToken: null } : {}),
       providerSpecificData: {
         authMethod: a.token.startsWith('pt-') ? 'pat' : 'device',
         userId: a.uid || null,
