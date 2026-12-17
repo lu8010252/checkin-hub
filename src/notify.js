@@ -53,12 +53,15 @@ export async function notifyCheckinResult({ results, summary, summaryArgs }) {
   const claimed = results.filter((r) => r.status === 'checked-in');
   const failed = results.filter((r) => r.status === 'failed');
   if (!claimed.length && !failed.length) return false;
+  const totalCredits = Number(summaryArgs?.credits) || 0;
   const title = failed.length
     ? `签到完成：成功 ${claimed.length}、失败 ${failed.length}`
-    : `签到完成：${claimed.length} 个账号 +${summaryArgs?.credits || 0} Credits`;
+    : totalCredits > 0
+      ? `签到完成：${claimed.length} 个账号 +${totalCredits} Credits`
+      : `签到完成：${claimed.length} 个账号`;
   const lines = [];
   for (const r of claimed.slice(0, 10)) {
-    lines.push(`✅ ${r.account}：+${r.claimedAmount || 0} ${CHECKIN_UNIT_HINT(r)}`);
+    lines.push(`✅ ${r.account}：${gainText(r)}`);
   }
   for (const f of failed.slice(0, 10)) {
     lines.push(`❌ ${f.account}：${f.error || f.message || '失败'}`);
@@ -67,6 +70,16 @@ export async function notifyCheckinResult({ results, summary, summaryArgs }) {
   return pushNtfy(title, lines.join('\n'), failed.length ? { tags: 'warning', priority: 'high' } : { tags: 'white_check_mark' });
 }
 
-function CHECKIN_UNIT_HINT(result) {
-  return result.unit || 'Credits';
+/** 单个账号的结果文案：+获得积分（剩余积分）。拿不到数量时只说签到成功，不显示误导性的 +0。 */
+function gainText(r) {
+  const unit = r.unit || 'Credits';
+  const amount = Number(r.claimedAmount);
+  const gain = Number.isFinite(amount) && amount > 0 ? `+${fmt(amount)} ${unit}` : '签到成功';
+  if (!Number.isFinite(r.remaining)) return gain;
+  const restUnit = r.remainingUnit || unit;
+  return `${gain}，剩余 ${fmt(r.remaining)} ${restUnit}`;
+}
+
+function fmt(n) {
+  return Number(n).toLocaleString('en-US');
 }

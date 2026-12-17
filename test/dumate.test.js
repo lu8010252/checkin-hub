@@ -18,6 +18,7 @@ import {
   redeemDumateInviteCode,
   DUMATE_TOKEN_URL,
   DUMATE_LOGIN_BONUS_URL,
+  DUMATE_LOGIN_BONUS_INFO_URL,
   DUMATE_USER_INFO_URL,
   DUMATE_INVITE_GET_URL,
   DUMATE_INVITE_REDEEM_URL,
@@ -99,6 +100,43 @@ test('DuMate 每日登录积分签到：成功领取', async () => {
   const r = await checkinDumate(account, { fetchImpl: mockFetch });
   assert.equal(r.status, 'checked-in');
   assert.match(r.message, /已领取今日登录/);
+});
+
+test('DuMate 签到：今日已领（loginBonusInfo 命中今天）→ already，且不再打领取接口', async () => {
+  const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+  let claimed = false;
+  const mockFetch = async (url) => {
+    if (url === DUMATE_LOGIN_BONUS_INFO_URL) {
+      return res(200, { code: 0, success: true, result: { totalTimes: 5, totalPoints: 5000, hasIssued: true, signInDays: [today] } });
+    }
+    if (url === DUMATE_LOGIN_BONUS_URL) { claimed = true; return res(200, { code: 0, success: true, result: true }); }
+    throw new Error('unexpected url');
+  };
+
+  const r = await checkinDumate({ meta: { cookieSiteSession: { cookie: COOKIE_HEADER } } }, { fetchImpl: mockFetch });
+  assert.equal(r.status, 'already');
+  assert.equal(r.claimedAmount, 0);
+  assert.equal(r.streakDays, 5);
+  assert.match(r.message, /连签 5 天/);
+  assert.equal(claimed, false, '今日已领时不应再调 loginBonus');
+});
+
+test('DuMate 签到：用 loginBonusInfo 累计积分差还原本次所得', async () => {
+  let calls = 0;
+  const mockFetch = async (url) => {
+    if (url === DUMATE_LOGIN_BONUS_INFO_URL) {
+      calls += 1;
+      // 领取前累计 2000 / 2 天，领取后 3000 / 3 天
+      return res(200, { code: 0, success: true, result: { totalTimes: calls + 1, totalPoints: calls === 1 ? 2000 : 3000, hasIssued: calls > 1, signInDays: [] } });
+    }
+    if (url === DUMATE_LOGIN_BONUS_URL) return res(200, { code: 0, success: true, result: true });
+    throw new Error('unexpected url');
+  };
+
+  const r = await checkinDumate({ meta: { cookieSiteSession: { cookie: COOKIE_HEADER } } }, { fetchImpl: mockFetch });
+  assert.equal(r.status, 'checked-in');
+  assert.equal(r.claimedAmount, 1000);
+  assert.equal(r.streakDays, 2, 'streakDays 回签到前口径（调度器 checked-in 时 +1）');
 });
 
 test('DuMate 签到：罐里缺 bce-user-info → heal 补齐并回写账号库（persistCookieJar）', async () => {

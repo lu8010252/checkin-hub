@@ -21,7 +21,7 @@ import {
 import { warmWorkbuddyClientPath } from './workbuddyLocal.js';
 import { warmClientDirs } from './clientDirs.js';
 import { logger } from './logger.js';
-import { notifyCheckinResult } from './notify.js';
+import { notifyCheckinResult, ntfyConfigured } from './notify.js';
 import { t as tr } from './i18n.js';
 
 /** 全局自动签到配置：默认开启、每 120 分钟一轮；面板「设置 → 通用」可关 / 调频。 */
@@ -326,6 +326,40 @@ async function runTickNow(opts) {
   try { return await runTickInner(opts); } finally { ticking = false; }
 }
 
+/**
+ * 给领取成功的结果补「剩余积分」字段（remaining / remainingUnit），供通知展示：
+ *   1. 接口自己回了余额（balanceAfter）直接用；
+ *   2. 否则按账号的产品 quota 现读一次（同一账号多条结果只读一次，读不到就留空）。
+ */
+async function attachRemaining(claimed, allAccounts) {
+  const cache = new Map();
+  await Promise.allSettled(claimed.map(async (r) => {
+    if (!r?.accountId) return;
+    if (Number.isFinite(r.remaining)) return;
+    if (Number.isFinite(r.balanceAfter)) {
+      r.remaining = r.balanceAfter;
+      return;
+    }
+    const account = allAccounts.find((a) => a.id === r.accountId);
+    const impl = account && productImpl(account.provider);
+    if (!impl || typeof impl.quota !== 'function') return;
+    if (!cache.has(account.id)) {
+      cache.set(account.id, (async () => {
+        try {
+          const q = await impl.quota(account, refreshContext(account, () => {}));
+          return q && Number.isFinite(q.remaining) ? q : null;
+        } catch {
+          return null;
+        }
+      })());
+    }
+    const q = await cache.get(account.id);
+    if (!q) return;
+    r.remaining = q.remaining;
+    if (q.unit) r.remainingUnit = q.unit;
+  }));
+}
+
 async function runTickInner(opts) {
   const allAccounts = await loadAccounts();
   // workbuddy-intl 无 checkin 动作（providers.js 的 intl 分支已删），providers 过滤天然跳过；
@@ -372,7 +406,7 @@ async function runTickInner(opts) {
 
       const ctx = { ...refreshContext(account, (message) => logger.info('CHECKIN', '{label}:{msg}', { label, msg: message })), traePrimaryIds: traePrimary };
       let outcome = await productImpl(account.provider).checkin(account, ctx);
-      outcome = { accountId: account.id, account: label, provider: account.provider, ...outcome };
+      outcome = { accountId: account.id, account: label, provider: account.provider, unit: CHECKIN_UNIT[account.provider] || 'Credits', ...outcome };
       if (account.provider === 'qoder' && outcome.risk) {
         if (outcome.status === 'checked-in') {
           deviceClaim = { day: today, accountId: account.id, name: label };
@@ -465,6 +499,10 @@ async function runTickInner(opts) {
   const none = results.filter((r) => r.status === 'no-activity');
   const limited = results.filter((r) => r.status === 'limited');
   const already = results.length - claimed.length - failed.length - none.length - limited.length;
+  // 通知里带「剩余积分」：领取成功的账号优先用接口自带余额（balanceAfter），
+  // 其余现场按产品 quota 读一次（只对本次真领取的账号，一天通常就几条；
+  // 没配 ntfy 推送就不多做这些请求）。
+  if (ntfyConfigured()) await attachRemaining(claimed, allAccounts);
   const totalCredits = claimed.reduce((sum, r) => sum + (r.claimedAmount || 0), 0);
   const summaryKey = limited.length
     ? '签到汇总：成功 {ok}（+{credits} Credits）、已领 {al}、本机限领 {limited}、无活动 {none}、失败 {fail}'

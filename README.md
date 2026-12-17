@@ -58,7 +58,7 @@ docker compose up -d
 | `CREDITDADDY_NTFY_URL` | 可选。签到有结果时推送到该 ntfy topic |
 | `CREDITDADDY_NTFY_TOKEN` | 可选。自建 ntfy 需要鉴权时填 |
 
-推送格式：纯文本 `标题\n正文`，与常见 ntfy 客户端一致；只在「本轮有领取成功或失败」时推，全为「今日已领」时不打扰。
+推送格式：纯文本 `标题\n正文`，与常见 ntfy 客户端一致；只在「本轮有领取成功或失败」时推，全为「今日已领」时不打扰。每个领取成功的账号一行，格式为 `✅ 账号：+获得积分 单位，剩余 余额 单位`（读不到余额时省略剩余部分；拿不到积分数时只写「签到成功」，不会显示误导性的 +0）。
 
 ## 跟上游同步
 
@@ -70,7 +70,7 @@ git merge upstream/main     # 冲突通常只出现在 src/checkin.js 的 import
 git push origin main        # 推送后 Actions 自动重建镜像
 ```
 
-本仓库的自有改动只有三处，冲突时保留即可：`Dockerfile`、`docker-compose.yml`、`src/notify.js` 与 `src/checkin.js` 里的一行钩子（`notifyCheckinResult(...)`）。
+本仓库的自有改动：`Dockerfile`、`docker-compose.yml`、`src/notify.js`，以及 `src/checkin.js` 的签到汇总钩子（`notifyCheckinResult(...)` 与通知用的剩余积分补读）和 `src/dumateClient.js` 的签到积分归因（用 `loginBonusInfo` 判重并回算本次所得），冲突时保留即可。
 
 ## 下载
 

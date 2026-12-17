@@ -23,6 +23,7 @@ export const DUMATE_CONSOLE_ORIGIN = 'https://console.bce.baidu.com';
 export const DUMATE_CONSOLE_HOST = 'console.bce.baidu.com';
 export const DUMATE_TOKEN_URL = `${DUMATE_CONSOLE_ORIGIN}/api/dumate/app/token/get`;
 export const DUMATE_LOGIN_BONUS_URL = `${DUMATE_CONSOLE_ORIGIN}/api/dumate/points/loginBonus`;
+export const DUMATE_LOGIN_BONUS_INFO_URL = `${DUMATE_CONSOLE_ORIGIN}/api/dumate/points/loginBonusInfo`;
 export const DUMATE_QUOTA_OVERVIEW_URL = `${DUMATE_CONSOLE_ORIGIN}/api/dumate/points/quota_overview`;
 export const DUMATE_USER_INFO_URL = `${DUMATE_CONSOLE_ORIGIN}/api/dumate/user/info`;
 export const DUMATE_INVITE_GET_URL = `${DUMATE_CONSOLE_ORIGIN}/api/dumate/invitation_code/get`;
@@ -242,6 +243,40 @@ export async function verifyDumateSession(credentialInput, { fetchImpl } = {}) {
 }
 
 /**
+ * 每日登录赠送积分状态：GET /api/dumate/points/loginBonusInfo
+ * → { totalTimes, totalPoints, hasIssued, signInDays[] }
+ * hasIssued / signInDays 命中今天 = 今日已领；totalPoints 是累计登录赠送积分，
+ * 领取前后两次读数之差即本次所得（loginBonus 领取接口本身只回 success，不带积分数）。
+ * @returns {Promise<{auth: boolean, ok: boolean, totalTimes?: number, totalPoints?: number, hasIssued?: boolean, signInDays?: string[], code?: string|number, error?: string}>}
+ */
+export async function fetchDumateLoginBonusInfo(credentialInput, { fetchImpl } = {}) {
+  const doIt = fetchImpl || ((u, init) => fetchJsonRace(u, { ...init, timeoutMs: FETCH_TIMEOUT_MS }));
+  try {
+    const res = await doIt(DUMATE_LOGIN_BONUS_INFO_URL, { method: 'GET', headers: dumateConsoleHeaders(credentialInput), redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400) return { auth: false, ok: false, error: t('DuMate 登录态已失效（控制台重定向到登录页）') };
+    const payload = parseConsoleJson(await res.text().catch(() => ''));
+    if (!payload) return { auth: false, ok: false, error: t('DuMate 登录态已失效（控制台返回登录页）') };
+    if (payload.code !== 0 || payload.success === false) {
+      const msg = consoleMessage(payload);
+      return { auth: !/登录|过期|login/i.test(msg), ok: false, code: payload.code, error: msg || `code=${payload.code}` };
+    }
+    const r = payload.result || {};
+    const totalTimes = Number(r.totalTimes);
+    const totalPoints = parseFloat(r.totalPoints);
+    return {
+      auth: true,
+      ok: true,
+      totalTimes: Number.isFinite(totalTimes) ? totalTimes : 0,
+      totalPoints: Number.isFinite(totalPoints) ? totalPoints : 0,
+      hasIssued: r.hasIssued === true,
+      signInDays: Array.isArray(r.signInDays) ? r.signInDays.map(String) : [],
+    };
+  } catch (err) {
+    return { auth: true, ok: false, error: err?.message || t('网络请求异常') };
+  }
+}
+
+/**
  * 每日领取登录积分：
  * @returns {Promise<{ status: 'checked-in'|'already'|'failed', claimedAmount?: number, message?: string, error?: string, authExpired?: boolean }>}
  */
@@ -269,12 +304,27 @@ export async function checkinDumate(account, { fetchImpl, persistCookieJar } = {
   }
 
   const doIt = fetchImpl || ((u, init) => fetchJsonRace(u, { ...init, timeoutMs: FETCH_TIMEOUT_MS }));
+  const cookieHeader = buildDumateCookieHeader(cookies);
 
   try {
+    // 先读今日签到状态：loginBonus 接口幂等，已领过也会返回成功——不先判就会把
+    // 「今日已领」误报成「签到成功 +0 积分」（2026-12-17 用户反馈）。
+    const bonusBefore = await fetchDumateLoginBonusInfo(cookieHeader, { fetchImpl: doIt }).catch(() => null);
+    const todayCn = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+    if (bonusBefore?.ok && (bonusBefore.hasIssued === true || bonusBefore.signInDays.includes(todayCn))) {
+      const days = bonusBefore.totalTimes || bonusBefore.signInDays.length;
+      return {
+        status: 'already',
+        claimedAmount: 0,
+        message: days > 0 ? t('今日已领（连签 {n} 天）', { n: days }) : t('今日已领取登录赠送积分'),
+        ...(days > 0 ? { streakDays: days } : {}),
+      };
+    }
+
     const res = await doIt(DUMATE_LOGIN_BONUS_URL, {
       method: 'POST',
       headers: {
-        Cookie: buildDumateCookieHeader(cookies),
+        Cookie: cookieHeader,
         csrftoken,
         'Content-Type': 'application/json',
         Accept: 'application/json',
@@ -298,8 +348,18 @@ export async function checkinDumate(account, { fetchImpl, persistCookieJar } = {
     }
 
     if (payload.success === true && payload.code === 0) {
+      // 领取接口只回成功标记、不带积分数：用 loginBonusInfo 累计积分的领取前后差值
+      // 还原本次所得；读不到就留 undefined（通知不再显示误导性的 +0）。
+      const bonusAfter = await fetchDumateLoginBonusInfo(cookieHeader, { fetchImpl: doIt }).catch(() => null);
+      const gained = bonusBefore?.ok && bonusAfter?.ok ? bonusAfter.totalPoints - bonusBefore.totalPoints : NaN;
+      // streakDays 统一按签到「前」口径回给调度器（它会在 checked-in 时补 +1）
+      const preDays = bonusBefore?.ok
+        ? bonusBefore.totalTimes
+        : (bonusAfter?.ok ? Math.max(0, bonusAfter.totalTimes - 1) : 0);
       return {
         status: 'checked-in',
+        ...(Number.isFinite(gained) && gained > 0 ? { claimedAmount: gained } : {}),
+        ...(preDays > 0 ? { streakDays: preDays } : {}),
         message: t('已领取今日登录赠送积分'),
       };
     }
