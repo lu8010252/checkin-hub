@@ -7,10 +7,14 @@
  *      - 带 Cookie 头（需含 BDUSS 与 bce-user-info）
  *      - 成功返回 { code: 0, success: true, result: { token, expired_at } }
  *      - 失败（重定向到登录页、返回 HTML 登录页或 JSON message 含“过期/登录”）判为会话失效
- *   2. 每日登录积分领取：
+ *   2. 每日签到（2026-12 起为「双端签到」）：
  *      POST https://console.bce.baidu.com/api/dumate/points/loginBonus
  *      - 请求头带 csrftoken（从 bce-user-info 解码取得）、Cookie、Origin/Referer
  *      - 接口自带幂等，成功返回 { code: 0, success: true }
+ *      - body 必须带 riskContext（官方 H5 app.28b6cfc0.js 模块 24754：双端签到
+ *        领 500 积分/天；手机端先领 200 后 PC 端还能补领剩余 300）。
+ *        GET /api/dumate/points/loginBonusInfo 的 hasIssued 只表示「今天签过」，
+ *        不代表 PC 端份额已领完，所以不能凭它跳过领取，要用前后 totalPoints 差判所得。
  *   3. 凭据 = 百度控制台会话 Cookie（支持 raw Cookie 字符串或 JSON array），
  *      捕获后可直接同步至 10Router（映射为 dumate 连接，以 Cookie 作为 apiKey）。
  */
@@ -18,6 +22,7 @@
 import { fetchJsonRace } from './zcodeClient.js';
 import { FETCH_TIMEOUT_MS } from './constants.js';
 import { t } from './i18n.js';
+import crypto from 'node:crypto';
 
 export const DUMATE_CONSOLE_ORIGIN = 'https://console.bce.baidu.com';
 export const DUMATE_CONSOLE_HOST = 'console.bce.baidu.com';
@@ -277,6 +282,32 @@ export async function fetchDumateLoginBonusInfo(credentialInput, { fetchImpl } =
 }
 
 /**
+ * 双端签到的 riskContext（对齐官方 H5 模块 2391 的字段口径）：
+ * PC 端 app=universe / js_env=h5；jt/z/oz 是百度 banti 风控 SDK 的产出，
+ * 官方在 SDK 缺失或超时时也原样送空串，这里同样留空。
+ * c 是设备标识：官方取 deviceId 里的 64 位 hex，这里按账号 uid 派生一个稳定值，
+ * 保证同一账号每次签到是同一台「设备」，不触发设备漂移。
+ */
+export function buildDumateRiskContext(cookies) {
+  const list = Array.isArray(cookies) ? cookies : parseDumateCookies(cookies);
+  const uid = extractDumateUserId(list) || '';
+  const seed = uid || buildDumateCookieHeader(list);
+  const c = crypto.createHash('sha256').update(`dumate-daily-checkin:${seed}`).digest('hex');
+  const baiduid = list.find((x) => x.name === 'BAIDUID')?.value || '';
+  return {
+    app: 'universe',
+    js_env: 'h5',
+    jt: '',
+    z: '',
+    oz: '',
+    ver: '1.18.0',
+    ua: DUMATE_USER_AGENT,
+    c,
+    ...(baiduid ? { baiduid } : {}),
+  };
+}
+
+/**
  * 每日领取登录积分：
  * @returns {Promise<{ status: 'checked-in'|'already'|'failed', claimedAmount?: number, message?: string, error?: string, authExpired?: boolean }>}
  */
@@ -307,19 +338,9 @@ export async function checkinDumate(account, { fetchImpl, persistCookieJar } = {
   const cookieHeader = buildDumateCookieHeader(cookies);
 
   try {
-    // 先读今日签到状态：loginBonus 接口幂等，已领过也会返回成功——不先判就会把
-    // 「今日已领」误报成「签到成功 +0 积分」（2026-12-17 用户反馈）。
+    // 领取前读一次累计签到积分做基线；注意不能凭 hasIssued 跳过领取——双端签到下
+    // 手机端领完 200 后 PC 端还能补领 300，hasIssued 仍是 true（2026-12-20 官方 H5 口径）。
     const bonusBefore = await fetchDumateLoginBonusInfo(cookieHeader, { fetchImpl: doIt }).catch(() => null);
-    const todayCn = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
-    if (bonusBefore?.ok && (bonusBefore.hasIssued === true || bonusBefore.signInDays.includes(todayCn))) {
-      const days = bonusBefore.totalTimes || bonusBefore.signInDays.length;
-      return {
-        status: 'already',
-        claimedAmount: 0,
-        message: days > 0 ? t('今日已领（连签 {n} 天）', { n: days }) : t('今日已领取登录赠送积分'),
-        ...(days > 0 ? { streakDays: days } : {}),
-      };
-    }
 
     const res = await doIt(DUMATE_LOGIN_BONUS_URL, {
       method: 'POST',
@@ -333,7 +354,7 @@ export async function checkinDumate(account, { fetchImpl, persistCookieJar } = {
         Referer: `${DUMATE_CONSOLE_ORIGIN}/`,
         'User-Agent': DUMATE_USER_AGENT,
       },
-      body: '{}',
+      body: JSON.stringify({ riskContext: buildDumateRiskContext(cookies) }),
       redirect: 'manual',
     });
 
@@ -346,12 +367,26 @@ export async function checkinDumate(account, { fetchImpl, persistCookieJar } = {
     if (!payload) {
       return { status: 'failed', error: t('登录态已失效（控制台返回登录页）'), authExpired: true };
     }
+    // 风控人机校验拦截（官方 H5 模块 33505：HTTP 206 + tri_cap）
+    if (res.status === 206 || payload.tri_cap) {
+      return { status: 'failed', error: t('DuMate 签到触发风控人机校验，请在客户端手动签到一次') };
+    }
 
     if (payload.success === true && payload.code === 0) {
       // 领取接口只回成功标记、不带积分数：用 loginBonusInfo 累计积分的领取前后差值
-      // 还原本次所得；读不到就留 undefined（通知不再显示误导性的 +0）。
+      // 还原本次所得；差值为 0 = 今天双端份额都已领完，报「已领」而不是「成功 +0」。
       const bonusAfter = await fetchDumateLoginBonusInfo(cookieHeader, { fetchImpl: doIt }).catch(() => null);
       const gained = bonusBefore?.ok && bonusAfter?.ok ? bonusAfter.totalPoints - bonusBefore.totalPoints : NaN;
+      if (Number.isFinite(gained) && gained <= 0) {
+        const info = bonusAfter.ok ? bonusAfter : bonusBefore;
+        const days = info.totalTimes || info.signInDays.length;
+        return {
+          status: 'already',
+          claimedAmount: 0,
+          message: days > 0 ? t('今日已领（连签 {n} 天）', { n: days }) : t('今日已领取登录赠送积分'),
+          ...(days > 0 ? { streakDays: days } : {}),
+        };
+      }
       // streakDays 统一按签到「前」口径回给调度器（它会在 checked-in 时补 +1）
       const preDays = bonusBefore?.ok
         ? bonusBefore.totalTimes
@@ -365,6 +400,9 @@ export async function checkinDumate(account, { fetchImpl, persistCookieJar } = {
     }
 
     const msg = consoleMessage(payload);
+    if (/已领|已签|重复|already/i.test(msg)) {
+      return { status: 'already', claimedAmount: 0, message: msg };
+    }
     const expired = /登录|过期|login/i.test(msg);
     return {
       status: 'failed',

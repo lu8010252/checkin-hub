@@ -102,7 +102,7 @@ test('DuMate 每日登录积分签到：成功领取', async () => {
   assert.match(r.message, /已领取今日登录/);
 });
 
-test('DuMate 签到：今日已领（loginBonusInfo 命中今天）→ already，且不再打领取接口', async () => {
+test('DuMate 双端签到：今天已签过仍要调领取（PC 端可补领），无新增积分才报 already', async () => {
   const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
   let claimed = false;
   const mockFetch = async (url) => {
@@ -114,11 +114,47 @@ test('DuMate 签到：今日已领（loginBonusInfo 命中今天）→ already�
   };
 
   const r = await checkinDumate({ meta: { cookieSiteSession: { cookie: COOKIE_HEADER } } }, { fetchImpl: mockFetch });
+  assert.equal(claimed, true, 'hasIssued 不代表 PC 端份额已领，仍应调 loginBonus');
   assert.equal(r.status, 'already');
   assert.equal(r.claimedAmount, 0);
   assert.equal(r.streakDays, 5);
   assert.match(r.message, /连签 5 天/);
-  assert.equal(claimed, false, '今日已领时不应再调 loginBonus');
+});
+
+test('DuMate 双端签到：手机端已领 200，PC 端补领剩余 300（riskContext 随请求带上）', async () => {
+  let calls = 0;
+  let body;
+  const mockFetch = async (url, init) => {
+    if (url === DUMATE_LOGIN_BONUS_INFO_URL) {
+      calls += 1;
+      return res(200, { code: 0, success: true, result: { totalTimes: calls === 1 ? 5 : 5, totalPoints: calls === 1 ? 200 : 500, hasIssued: true, signInDays: [] } });
+    }
+    if (url === DUMATE_LOGIN_BONUS_URL) { body = JSON.parse(init.body); return res(200, { code: 0, success: true, result: true }); }
+    throw new Error('unexpected url');
+  };
+
+  const r = await checkinDumate({ meta: { cookieSiteSession: { cookie: COOKIE_HEADER } } }, { fetchImpl: mockFetch });
+  assert.equal(r.status, 'checked-in');
+  assert.equal(r.claimedAmount, 300, 'PC 端补领的是差额');
+  const rc = body.riskContext;
+  assert.ok(rc, 'loginBonus 必须带 riskContext');
+  assert.equal(rc.app, 'universe');
+  assert.equal(rc.js_env, 'h5');
+  assert.match(rc.c, /^[0-9a-f]{64}$/);
+  assert.ok(rc.ua.includes('Chrome'));
+});
+
+test('DuMate 签到：风控人机校验（HTTP 206 + tri_cap）报可操作错误', async () => {
+  const mockFetch = async (url) => {
+    if (url === DUMATE_LOGIN_BONUS_INFO_URL) {
+      return res(200, { code: 0, success: true, result: { totalTimes: 0, totalPoints: 0, hasIssued: false, signInDays: [] } });
+    }
+    if (url === DUMATE_LOGIN_BONUS_URL) return res(206, { tri_cap: true, tri_reason: 'risk' });
+    throw new Error('unexpected url');
+  };
+  const r = await checkinDumate({ meta: { cookieSiteSession: { cookie: COOKIE_HEADER } } }, { fetchImpl: mockFetch });
+  assert.equal(r.status, 'failed');
+  assert.match(r.error, /风控/);
 });
 
 test('DuMate 签到：用 loginBonusInfo 累计积分差还原本次所得', async () => {
