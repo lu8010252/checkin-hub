@@ -140,6 +140,7 @@ test('DuMate 双端签到：手机端已领 200，PC 端补领剩余 300（riskC
   assert.ok(rc, 'loginBonus 必须带 riskContext');
   assert.equal(rc.app, 'universe');
   assert.equal(rc.js_env, 'h5');
+  assert.equal(rc.ver, '1.0.102', '桌面端版本号（手机端 1.18.0 会被判旧版拒绝）');
   assert.match(rc.c, /^[0-9a-f]{64}$/);
   assert.ok(rc.ua.includes('Chrome'));
 });

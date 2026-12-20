@@ -300,7 +300,10 @@ export function buildDumateRiskContext(cookies) {
     jt: '',
     z: '',
     oz: '',
-    ver: '1.18.0',
+    // 服务端按这个版本号卡活动准入（「您当前版本无法参加此活动」）：
+    // 填桌面端版本（1.0.x，不是手机端的 1.18.0）。默认 1.0.102（2026-12 官方安装包），
+    // 以后官方抬高门槛时用环境变量 DUMATE_CLIENT_VERSION 覆盖即可，不必改代码重建。
+    ver: String(process.env.DUMATE_CLIENT_VERSION || '').trim() || '1.0.102',
     ua: DUMATE_USER_AGENT,
     c,
     ...(baiduid ? { baiduid } : {}),

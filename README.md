@@ -57,6 +57,7 @@ docker compose up -d
 | `CREDITDADDY_PASSWORD` | 面板访问密码 |
 | `CREDITDADDY_NTFY_URL` | 可选。签到有结果时推送到该 ntfy topic |
 | `CREDITDADDY_NTFY_TOKEN` | 可选。自建 ntfy 需要鉴权时填 |
+| `DUMATE_CLIENT_VERSION` | 可选。DuMate 双端签到用的桌面端版本号，默认 `1.0.102`；若日志提示「您当前版本无法参加此活动」，改成官方最新桌面端版本号即可 |
 
 推送格式：纯文本 `标题\n正文`，与常见 ntfy 客户端一致；只在「本轮有领取成功或失败」时推，全为「今日已领」时不打扰。每个领取成功的账号一行，格式为 `✅ 账号：+获得积分 单位，剩余 余额 单位`（读不到余额时省略剩余部分；拿不到积分数时只写「签到成功」，不会显示误导性的 +0）。
 
