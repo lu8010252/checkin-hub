@@ -24,6 +24,7 @@ process.env.CREDITDADDY_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'creditdadd
 process.env.AUTOCLAW_DATA_DIR = path.join(process.env.CREDITDADDY_HOME, 'no-autoclaw');
 
 import {
+  AUTOCLAW_DAILY_SIGNIN_TASK,
   AUTOCLAW_GLOBAL_HOST,
   AUTOCLAW_CN_HOST,
   AUTOCLAW_PATHS,
@@ -45,12 +46,18 @@ import {
   isAutoclawDeadLogin,
   refreshAutoclawCredentials,
   claimAutoclawDailySignin,
-  fetchAutoclawWallets,
   fetchAutoclawCheckinCard,
+  claimAutoclawCheckinCard,
+  autoclawCardSignedInToday,
+  autoclawCardReward,
+  autoclawCheckinFailReason,
+  fetchAutoclawWallets,
+  fetchAutoclawTasks,
   fetchAutoclawSigninStatus,
   fetchAutoclawExpiringInstances,
   fetchAutoclawLedgers,
   bucketByExpiry,
+  autoclawLedgerSignedInToday,
   normalizeAutoclawQuota,
   checkinAutoclaw,
   resolveAutoclawAuth,
@@ -218,62 +225,42 @@ test('AutoClaw 业务码：解释 + 死链判定', () => {
 
 // ── 2. 签到三态 ──
 
-test('AutoClaw 签到：成功 / 已签 / 失败三态（资产运营线 2026-12-18）', async () => {
+test('AutoClaw 签到：成功 / 已签 / 失败三态', async () => {
   const at = mkJwt(CN_CLAIMS);
 
-  const claimedFetch = mockFetch([[AUTOCLAW_PATHS.checkinClaim, () => okRes({
-    code: 0, msg: 'success', data: {
-      result: 'success', claim_status: 'claimed', claimed_amount: 300,
-      items: [{ amount: 300, replayed: false, status: 'granted', title: '每日签到' }],
-      streak: { current_streak_days: 3 },
-    },
+  const claimedFetch = mockFetch([[AUTOCLAW_PATHS.taskComplete, () => okRes({
+    code: 0, data: { success: true, reward_points: 200, continuous_days: 3 },
   })]]);
-  const c = await claimAutoclawDailySignin(at, { region: 'cn', fetchImpl: claimedFetch });
+  const c = await claimAutoclawDailySignin(at, { region: 'cn', deviceId: 'd'.repeat(64), fetchImpl: claimedFetch });
   assert.equal(c.claimed, true);
-  assert.equal(c.points, 300);
+  assert.equal(c.points, 200);
   assert.equal(c.streak, 3);
-  // 请求体只有 client_request_id（身份走 Bearer）；头必带 X-Request-ID
-  const call = claimedFetch.calls[0];
-  assert.deepEqual(Object.keys(call.body), ['client_request_id']);
-  assert.match(call.body.client_request_id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-  assert.ok(call.headers['X-Request-ID'], 'X-Request-ID 必带');
+  // 请求体必带 task_id + source_id + device_id（缺 device_id → 400001）
+  // ⚠ source_id 必须跟随 region：CN 号发 'autoclaw' 会把出签铸成 intl 家族（issue #78）
+  const body = claimedFetch.calls[0].body;
+  assert.equal(body.task_id, AUTOCLAW_DAILY_SIGNIN_TASK);
+  assert.equal(body.task_id, 'daily_signin');
+  assert.equal(body.source_id, 'agent');
+  assert.equal(body.source_id, autoclawSourceId('cn'));
+  assert.equal(body.device_id, 'd'.repeat(64));
 
-  // 已领（幂等回放：code 0 + items[].replayed=true，官方客户端当日重试就是这条）→ already
-  const alreadyFetch = mockFetch([[AUTOCLAW_PATHS.checkinClaim, () => okRes({
-    code: 0, data: { result: 'success', claim_status: 'claimed', claimed_amount: 300, items: [{ amount: 300, replayed: true, status: 'granted' }] },
-  })]]);
-  const a = await claimAutoclawDailySignin(at, { region: 'cn', fetchImpl: alreadyFetch });
+  const alreadyFetch = mockFetch([[AUTOCLAW_PATHS.taskComplete, () => okRes({ code: 0, data: { already_completed: true } })]]);
+  const a = await claimAutoclawDailySignin(at, { region: 'cn', deviceId: 'd', fetchImpl: alreadyFetch });
   assert.equal(a.claimed, false);
   assert.equal(a.already, true);
 
-  // 已领（业务码 650304）→ already
-  const codeAlreadyFetch = mockFetch([[AUTOCLAW_PATHS.checkinClaim, () => okRes({ code: 650304, msg: '今日已领取' })]]);
-  const ca = await claimAutoclawDailySignin(at, { region: 'cn', fetchImpl: codeAlreadyFetch });
-  assert.equal(ca.claimed, false);
-  assert.equal(ca.already, true);
-
-  // 拒绝（650301 不可参与）→ failed，带上游 msg
-  const failFetch = mockFetch([[AUTOCLAW_PATHS.checkinClaim, () => okRes({ code: 650301, msg: '活动未开放' })]]);
-  const f = await claimAutoclawDailySignin(at, { region: 'cn', fetchImpl: failFetch });
+  const failFetch = mockFetch([[AUTOCLAW_PATHS.taskComplete, () => okRes({ code: 0, data: { success: false, message: '活动已结束' } })]]);
+  const f = await claimAutoclawDailySignin(at, { region: 'cn', deviceId: 'd', fetchImpl: failFetch });
   assert.equal(f.claimed, false);
   assert.equal(f.already, false);
-  assert.equal(f.message, '活动未开放');
+  assert.equal(f.message, '活动已结束');
 
   // 401 → 抛 auth 错误（供上层按「凭据失效」处理）
-  const deadFetch = mockFetch([[AUTOCLAW_PATHS.checkinClaim, () => okRes('', 401)]]);
+  const deadFetch = mockFetch([[AUTOCLAW_PATHS.taskComplete, () => okRes('', 401)]]);
   await assert.rejects(
-    () => claimAutoclawDailySignin(at, { region: 'cn', fetchImpl: deadFetch }),
+    () => claimAutoclawDailySignin(at, { region: 'cn', deviceId: 'd', fetchImpl: deadFetch }),
     (e) => e.auth === true && e.signIn === 'expired',
   );
-});
-
-test('AutoClaw 签到：网关 404 纯文本（2026-12-18 事故形态）把 HTTP status 讲清楚', async () => {
-  const at = mkJwt(CN_CLAIMS);
-  const nf = mockFetch([[AUTOCLAW_PATHS.checkinClaim, () => okRes('404 page not found', 404)]]);
-  const r = await claimAutoclawDailySignin(at, { region: 'cn', fetchImpl: nf });
-  assert.equal(r.claimed, false);
-  assert.match(r.message, /HTTP 404/, 'status 必须可见');
-  assert.ok(!r.message.includes('AutoClaw 签到失败'), '不再落笼统兜底文案');
 });
 
 test('AutoClaw 签到：网络异常不抛，回 failed 让调度器下一轮重试', async () => {
@@ -372,15 +359,42 @@ const WALLETS = {
   },
 };
 
+test('AutoClaw 账号面：本域回 410000「用户未登录」时自动换到 zhipuai.cn 域', async () => {
+  // 2026-12-18 实锤：OAuth 家族 token（source_id=autoclaw*）在 autoglm.ai 被判
+  // code 410000，但同一枚 token 在 zhipuai.cn 正常读到余额。CD 旧口径只打一个域，
+  // 把国内加速域签发的号全判死（截图里的「积分读取失败：用户未登录」）。
+  const at = mkJwt(INTL_CLAIMS);
+  const f = mockFetch([
+    [AUTOCLAW_GLOBAL_HOST + AUTOCLAW_PATHS.wallets, () => okRes({ code: 410000, msg: '用户未登录，请重新登录' })],
+    [AUTOCLAW_CN_HOST + AUTOCLAW_PATHS.wallets, () => okRes(WALLETS)],
+  ]);
+  const wallets = await fetchAutoclawWallets(at, { region: 'intl', fetchImpl: f });
+  assert.equal(wallets.total_balance, WALLETS.data.total_balance);
+  const hosts = f.calls.map((c) => new URL(c.url).origin);
+  assert.deepEqual(hosts, [AUTOCLAW_GLOBAL_HOST, AUTOCLAW_CN_HOST], '先本域，判死后才换域');
+});
+
+test('AutoClaw 账号面：非「域不认 token」的业务码不换域（避免吞真错误）', async () => {
+  const at = mkJwt(CN_CLAIMS);
+  const f = mockFetch([
+    [AUTOCLAW_CN_HOST + AUTOCLAW_PATHS.wallets, () => okRes({ code: 500000, msg: '资产服务异常' })],
+  ]);
+  await assert.rejects(
+    () => fetchAutoclawWallets(at, { region: 'cn', fetchImpl: f }),
+    (e) => /资产服务异常/.test(e.message),
+  );
+  assert.equal(f.calls.length, 1, '500000 是真实业务错误，不该继续换域白打');
+});
+
 test('AutoClaw 额度：钱包总额作主行，非零分类作明细', async () => {
   const at = mkJwt(CN_CLAIMS);
   const f = mockFetch([
     [AUTOCLAW_PATHS.wallets, () => okRes(WALLETS)],
-    [AUTOCLAW_PATHS.checkinCard, () => okRes({ code: 0, msg: 'success', data: { biz_date: '2026-12-18', claim_status: 'claimed', total_claimable_amount: 300, daily: { amount: 300 } } })],
+    [AUTOCLAW_PATHS.taskList, () => okRes({ data: [{ task_id: 'daily_signin', status: 'completed', reward_points: 200 }] })],
   ]);
   const wallets = await fetchAutoclawWallets(at, { region: 'cn', fetchImpl: f });
-  const card = await fetchAutoclawCheckinCard(at, { region: 'cn', fetchImpl: f });
-  assert.equal(card.claim_status, 'claimed');
+  const tasks = await fetchAutoclawTasks(at, { region: 'cn', fetchImpl: f });
+  assert.equal(tasks.length, 1);
   const signin = await fetchAutoclawSigninStatus(at, { region: 'cn', fetchImpl: f });
   assert.equal(signin.done, true);
 
@@ -437,11 +451,11 @@ test('AutoClaw 逐包到期拉取：window/page_size 参数就位 + page_token �
 });
 
 
-test('AutoClaw 签到卡：裸 { data: {...} } 无 code 信封也算成功', async () => {
+test('AutoClaw 额度：task-list 裸 { data: [...] } 无 code 也算成功', async () => {
   const at = mkJwt(CN_CLAIMS);
-  const f = mockFetch([[AUTOCLAW_PATHS.checkinCard, () => okRes({ data: { biz_date: '2026-12-18', claim_status: 'unclaimed', daily: { amount: 300 } } })]]);
-  const card = await fetchAutoclawCheckinCard(at, { region: 'cn', fetchImpl: f });
-  assert.equal(card.claim_status, 'unclaimed');
+  const f = mockFetch([[AUTOCLAW_PATHS.taskList, () => okRes({ data: [] })]]);
+  const tasks = await fetchAutoclawTasks(at, { region: 'cn', fetchImpl: f });
+  assert.deepEqual(tasks, []);
 });
 
 test('AutoClaw 额度：读不到要抛错，绝不报 0', async () => {
@@ -522,6 +536,7 @@ test('AutoClaw 到期桶：instances 端点失败不拖垮额度卡', async () =
   const f = mockFetch([
     [AUTOCLAW_PATHS.wallets, () => okRes(WALLETS)],
     [AUTOCLAW_PATHS.pointsExpiringInstances, () => okRes({ code: 500000, msg: '资产服务异常' })],
+    [AUTOCLAW_PATHS.taskList, () => okRes({ data: [] })],
   ]);
   const q = await (async () => {
     const w = await fetchAutoclawWallets(at, { region: 'cn', fetchImpl: f });
@@ -533,21 +548,46 @@ test('AutoClaw 到期桶：instances 端点失败不拖垮额度卡', async () =
   assert.ok(q.parts.some((p) => p.name === '奖励积分'), '降级回分类行');
 });
 
-test('AutoClaw 签到状态：card claim_status 为准（unclaimed 不翻正）', async () => {
+test('AutoClaw 台账路径用 ? 起 query，不是 &（反解错误会让签到兜底永远 404）', async () => {
+  // 2026-12-18 实锤：ledgers_std 路径本身无 query，`&asset_type=...` 被上游当路径一部分
+  // 直接 404，台账兜底从来没生效过；改成 `?asset_type=...` 才读到当天签到入账。
   const at = mkJwt(CN_CLAIMS);
-  const f = mockFetch([
-    [AUTOCLAW_PATHS.checkinCard, () => okRes({ code: 0, msg: 'success', data: { biz_date: '2026-12-18', claim_status: 'unclaimed', daily: { amount: 300 } } })],
-  ]);
-  const s = await fetchAutoclawSigninStatus(at, { region: 'cn', fetchImpl: f });
-  assert.equal(s.done, false, 'card 与发放同源，不再有台账兜底口径');
-  assert.equal(s.reward, 300);
+  const f = mockFetch([['/agent-assetmgr/api/v1/ledgers_std?asset_type=point', () => okRes({ code: 0, data: { entries: [
+    { mutation_type: 'credit', amount: 300, description: '每日签到奖励', occurred_at: `${new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)}T01:00:00+08:00` },
+  ] } })]]);
+  const ledgers = await fetchAutoclawLedgers(at, { region: 'cn', fetchImpl: f });
+  assert.equal(ledgers.entries.length, 1);
+  assert.ok(f.calls[0].url.includes('/ledgers_std?asset_type=point'), 'query 必须走 ?');
+  assert.ok(!f.calls[0].url.includes('ledgers_std&'), '不能是 & 直接拼在路径后');
 });
 
-test('AutoClaw 签到状态：读不到 card 回 null，绝不报成已签', async () => {
+test('AutoClaw 签到状态：task 行滞后时以台账当日 credit 行兜底翻正', async () => {
   const at = mkJwt(CN_CLAIMS);
-  const f = mockFetch([[AUTOCLAW_PATHS.checkinCard, () => okRes('404 page not found', 404)]]);
+  const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+  const f = mockFetch([
+    [AUTOCLAW_PATHS.taskList, () => okRes({ data: [{ task_id: 'daily_signin', status: 'incomplete', reward_points: 200 }] })],
+    [AUTOCLAW_PATHS.ledgers, () => okRes({ code: 0, data: { entries: [
+      { mutation_type: 'debit', amount: -10, description: 'AutoClaw Auto模型消耗积分', metadata: { reason: 'model_usage' }, occurred_at: `${today}T02:43:06+08:00` },
+      { mutation_type: 'credit', amount: 300, description: '每日签到奖励', occurred_at: `${today}T01:06:03+08:00` },
+      { mutation_type: 'credit', amount: 200, description: '每日签到', occurred_at: `${today}T01:07:09+08:00` },
+    ] } })],
+  ]);
   const s = await fetchAutoclawSigninStatus(at, { region: 'cn', fetchImpl: f });
-  assert.equal(s, null, '读不到状态只能回 null，调用方按未知处理');
+  assert.equal(s.done, true, '台账当日「每日签到」credit 行证明当天已闭环');
+});
+
+test('AutoClaw 签到状态：连签加成行也算签到；昨日台账不翻今日', async () => {
+  // 2026-12-18 实测：当天只有「每日签到奖励 +300」一笔（上游改了入账形状），
+  // 只认精确「每日签到」会把已签到成功的号判成未签 → 两种描述都算今天已签
+  assert.equal(autoclawLedgerSignedInToday([
+    { mutation_type: 'credit', amount: 300, description: '每日签到奖励', occurred_at: '2026-11-29T01:06:03+08:00' },
+  ], new Date('2026-11-29T10:00:00+08:00').getTime()), true);
+  // 「每日签到」在昨日 → 不算今日
+  assert.equal(autoclawLedgerSignedInToday([
+    { mutation_type: 'credit', amount: 200, description: '每日签到', occurred_at: '2026-11-28T01:06:03+08:00' },
+  ], new Date('2026-11-29T10:00:00+08:00').getTime()), false);
+  // 无台账数据 → 维持 false（台账只见历史，无行≠未签）
+  assert.equal(autoclawLedgerSignedInToday([], new Date('2026-11-29T10:00:00+08:00').getTime()), false);
 });
 
 // ── 5. 本机收割（临时目录 + 注入 codec，隔离真机） ──
@@ -817,10 +857,86 @@ test('resolveAutoclawAuth：没有任何凭据时抛 auth 错误（可操作指�
 
 // ── 7. checkinAutoclaw 整体：status 与 balanceAfter 落库字段 ──
 
-test('checkinAutoclaw：成功回带 claimedAmount / streakDays / balanceAfter', async () => {
+test('AutoClaw 新版签到卡：路径/幂等体/业务码映射（2026-12-22 反解客户端）', async () => {
+  // 路径用字面量钉住：mock 路由引用同一常量，若只改常量测试也会跟着绿，抓不到协议回退
+  assert.equal(AUTOCLAW_PATHS.checkinCard, '/asset-operation/api/v2/checkin/card');
+  assert.equal(AUTOCLAW_PATHS.checkinClaim, '/asset-operation/api/v2/checkin/claim');
+  const at = mkJwt(CN_CLAIMS);
+  const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+  const f = mockFetch([
+    // 卡面未领 → claim 成功 → 再读卡拿连签天数
+    [AUTOCLAW_PATHS.checkinCard, () => okRes({ code: 0, data: {
+      biz_date: today, card_visible: true, claim_status: 'unclaimed', claimed_amount: 0,
+      daily: { amount: 300, streak: { current_streak_days: 2 } },
+    } })],
+    [AUTOCLAW_PATHS.checkinClaim, () => okRes({ code: 0, data: {
+      result: 'success', claimed_amount: 300, items: [{ reward_source: 'daily', status: 'granted', replayed: false }],
+    } })],
+  ]);
+  const card = await fetchAutoclawCheckinCard(at, { region: 'cn', fetchImpl: f });
+  assert.equal(card.card_visible, true);
+  assert.equal(autoclawCardSignedInToday(card), false);
+  assert.equal(autoclawCardReward(card).points, 0);
+  const r = await claimAutoclawCheckinCard(at, { region: 'cn', fetchImpl: f });
+  assert.equal(r.claimed, true);
+  assert.equal(r.points, 300);
+  assert.equal(r.streak, 2, '连签天数从新卡的 current_streak_days 取');
+  const claim = f.calls.find((c) => c.url.includes(AUTOCLAW_PATHS.checkinClaim));
+  assert.ok(claim);
+  assert.match(claim.body.client_request_id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-/, 'client_request_id 必须是 UUID v4 幂等键');
+  assert.ok(claim.headers['X-Request-ID'], '客户端新端点带 X-Request-ID');
+  assert.equal(autoclawCheckinFailReason(650304), 'already_claimed');
+  assert.equal(autoclawCheckinFailReason(410000), 'unauthenticated');
+});
+
+test('AutoClaw 签到卡：业务日按北京时间、幂等重放=already、隐藏卡回 null', async () => {
+  const now = new Date('2026-12-22T10:00:00+08:00').getTime();
+  assert.equal(autoclawCardSignedInToday({
+    biz_date: '2026-12-22', claim_status: 'claimed', claimed_items: [{ reward_source: 'daily', status: 'granted' }],
+  }, now), true);
+  assert.equal(autoclawCardSignedInToday({
+    biz_date: '2026-12-21', claim_status: 'claimed', claimed_items: [{ reward_source: 'daily', status: 'granted' }],
+  }, now), false, '昨天的卡不能翻成今天已签');
+  assert.equal(autoclawCardSignedInToday({ biz_date: '2026-12-22', claim_status: 'unclaimed', claimed_items: [] }, now), false);
+
   const at = mkJwt(CN_CLAIMS);
   const f = mockFetch([
-    [AUTOCLAW_PATHS.checkinClaim, () => okRes({ code: 0, msg: 'success', data: { result: 'success', claim_status: 'claimed', claimed_amount: 300, items: [{ amount: 300, replayed: false, status: 'granted', title: '每日签到' }], streak: { current_streak_days: 3 } } })],
+    [AUTOCLAW_PATHS.checkinCard, () => okRes({ code: 0, data: { card_visible: false } })],
+    [AUTOCLAW_PATHS.checkinClaim, () => okRes({ code: 0, data: {
+      result: 'success', claimed_amount: 300, items: [{ reward_source: 'daily', status: 'granted', replayed: true }],
+    } })],
+  ]);
+  assert.equal(await fetchAutoclawCheckinCard(at, { region: 'cn', fetchImpl: f }), null, 'card_visible=false 视为无活动');
+  const r = await claimAutoclawCheckinCard(at, { region: 'cn', fetchImpl: f });
+  assert.equal(r.already, true, 'items 全 replayed 是幂等重放，报已签到而不是又发积分');
+});
+
+test('checkinAutoclaw：新卡已领直接 already，不打 claim（含积分/连签/balanceAfter）', async () => {
+  const at = mkJwt(CN_CLAIMS);
+  const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+  const f = mockFetch([
+    [AUTOCLAW_PATHS.checkinCard, () => okRes({ code: 0, data: {
+      biz_date: today, card_visible: true, claim_status: 'claimed', claimed_amount: 300,
+      daily: { amount: 300, streak: { current_streak_days: 2 } },
+    } })],
+    [AUTOCLAW_PATHS.wallets, () => okRes(WALLETS)],
+  ]);
+  await withTempAutoclaw({ accessToken: at, refreshToken: mkJwt({ ...CN_CLAIMS, source_id: 'agentrefresh_token' }), userInfo: USER_INFO }, async () => {
+    const out = await checkinAutoclaw({ provider: 'autoclaw-cn', token: at }, { fetchImpl: f });
+    assert.equal(out.status, 'already');
+    assert.equal(out.claimedAmount, 300);
+    assert.equal(out.streakDays, 2);
+    assert.equal(out.balanceAfter, 20150);
+    assert.ok(!f.calls.some((c) => c.url.includes(AUTOCLAW_PATHS.checkinClaim)), '已领不再打 claim');
+  });
+});
+
+test('checkinAutoclaw：新版领取得 checked-in，claimedAmount / streakDays / balanceAfter 落库字段齐全', async () => {
+  const at = mkJwt(CN_CLAIMS);
+  let cardPhase = 0;
+  const f = mockFetch([
+    [AUTOCLAW_PATHS.checkinCard, () => okRes({ code: 0, data: { biz_date: new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10), card_visible: true, claim_status: cardPhase ? 'claimed' : 'unclaimed', claimed_amount: cardPhase ? 300 : 0, daily: { amount: 300, streak: { current_streak_days: 2 } } } })],
+    [AUTOCLAW_PATHS.checkinClaim, () => { cardPhase = 1; return okRes({ code: 0, data: { result: 'success', claimed_amount: 300, items: [{ reward_source: 'daily', status: 'granted', replayed: false }] } }); }],
     [AUTOCLAW_PATHS.wallets, () => okRes(WALLETS)],
   ]);
   await withTempAutoclaw({ accessToken: at, refreshToken: mkJwt({ ...CN_CLAIMS, source_id: 'agentrefresh_token' }), userInfo: USER_INFO }, async () => {
@@ -828,21 +944,63 @@ test('checkinAutoclaw：成功回带 claimedAmount / streakDays / balanceAfter',
     assert.equal(out.status, 'checked-in');
     assert.equal(out.claimedAmount, 300);
     // 调度器对 checked-in 会再 +1 显示，所以这里回传 streak-1
-    assert.equal(out.streakDays, 2);
+    assert.equal(out.streakDays, 1);
     assert.equal(out.balanceAfter, 20150);
   });
 });
 
-test('checkinAutoclaw：已签到走 already（当天不再重打）', async () => {
+test('checkinAutoclaw：新端点失败才退旧 task-complete；旧端点 404 时错误带 HTTP 状态', async () => {
   const at = mkJwt(CN_CLAIMS);
+  const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
   const f = mockFetch([
-    [AUTOCLAW_PATHS.checkinClaim, () => okRes({ code: 0, data: { result: 'success', claim_status: 'claimed', claimed_amount: 300, items: [{ amount: 300, replayed: true, status: 'granted' }] } })],
+    [AUTOCLAW_PATHS.checkinCard, () => okRes({ code: 0, data: { biz_date: today, card_visible: true, claim_status: 'unclaimed', claimed_amount: 0 } })],
+    ['/agent-assetmgr/api/v1/ledgers_std?', () => okRes({ code: 0, data: { entries: [
+      { mutation_type: 'debit', amount: -10, description: '模型消耗', occurred_at: `${today}T03:00:00+08:00` },
+    ] } })],
+    [AUTOCLAW_PATHS.wallets, () => okRes(WALLETS)],
+    // 新端点在传输层就失败（接口再变/被网关挡掉）→ 才允许退旧 task-complete
+    [AUTOCLAW_PATHS.checkinClaim, async () => { throw new Error('fetch failed'); }],
+    [AUTOCLAW_PATHS.taskComplete, () => okRes('404 page not found', 404)],
+  ]);
+  await withTempAutoclaw({ accessToken: at, refreshToken: mkJwt({ ...CN_CLAIMS, source_id: 'agentrefresh_token' }), userInfo: USER_INFO }, async () => {
+    const out = await checkinAutoclaw({ provider: 'autoclaw-cn', token: at }, { fetchImpl: f });
+    assert.equal(out.status, 'failed');
+    assert.match(out.error, /HTTP 404/, '旧端点 404 也要带状态，便于判定是接口下线而非账号问题');
+    assert.ok(f.calls.some((c) => c.url.includes(AUTOCLAW_PATHS.checkinClaim)), '先打新端点');
+    assert.ok(f.calls.some((c) => c.url.includes(AUTOCLAW_PATHS.taskComplete)), '新端点失败后退旧端点');
+  });
+});
+
+test('checkinAutoclaw：新端点 650304 直接 already，不打旧端点', async () => {
+  const at = mkJwt(CN_CLAIMS);
+  const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+  const f = mockFetch([
+    [AUTOCLAW_PATHS.checkinCard, () => okRes({ code: 0, data: { biz_date: today, card_visible: true, claim_status: 'unclaimed', claimed_amount: 0 } })],
+    [AUTOCLAW_PATHS.checkinClaim, () => okRes({ code: 650304, msg: 'already claimed' })],
     [AUTOCLAW_PATHS.wallets, () => okRes(WALLETS)],
   ]);
   await withTempAutoclaw({ accessToken: at, refreshToken: mkJwt({ ...CN_CLAIMS, source_id: 'agentrefresh_token' }), userInfo: USER_INFO }, async () => {
     const out = await checkinAutoclaw({ provider: 'autoclaw-cn', token: at }, { fetchImpl: f });
     assert.equal(out.status, 'already');
-    assert.equal(out.claimedAmount, undefined);
+    assert.ok(!f.calls.some((c) => c.url.includes(AUTOCLAW_PATHS.taskComplete)), '新端点明确已领就不再打旧端点');
+  });
+});
+
+test('checkinAutoclaw：台账显示今天已签到时直接 already，不再打 404 端点', async () => {
+  const at = mkJwt(CN_CLAIMS);
+  const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+  const f = mockFetch([
+    ['/agent-assetmgr/api/v1/ledgers_std?', () => okRes({ code: 0, data: { entries: [
+      { mutation_type: 'credit', amount: 300, description: '每日签到奖励', occurred_at: `${today}T01:06:03+08:00` },
+    ] } })],
+    [AUTOCLAW_PATHS.wallets, () => okRes(WALLETS)],
+    [AUTOCLAW_PATHS.taskComplete, () => okRes('404 page not found', 404)],
+  ]);
+  await withTempAutoclaw({ accessToken: at, refreshToken: mkJwt({ ...CN_CLAIMS, source_id: 'agentrefresh_token' }), userInfo: USER_INFO }, async () => {
+    const out = await checkinAutoclaw({ provider: 'autoclaw-cn', token: at }, { fetchImpl: f });
+    assert.equal(out.status, 'already', '台账已入账就报已签到，别让卡面挂假失败');
+    assert.equal(out.balanceAfter, 20150);
+    assert.ok(!f.calls.some((c) => c.url.includes(AUTOCLAW_PATHS.taskComplete)), '已签到不应再打 404 端点');
   });
 });
 

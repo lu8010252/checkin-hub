@@ -5,14 +5,7 @@
 
 <img src="desktop/icon.png" width="96" alt="CreditDaddy">
 
-# CreditDaddy（本仓库为 Docker 定制版）
-
-> **定制说明**：本仓库 fork 自 [techysy/CreditDaddy](https://github.com/techysy/CreditDaddy)，只做两件事：
-> 1. 加了 Docker 镜像构建（`Dockerfile` + `.github/workflows/docker.yml`，产出 `ghcr.io/lu8010252/checkin-hub`）；
-> 2. 加了 ntfy 签到推送（`src/notify.js`，钩在 `src/checkin.js` 的签到汇总处），配置环境变量 `CREDITDADDY_NTFY_URL` / `CREDITDADDY_NTFY_TOKEN` 即生效。
->
-> 部署见下面的 [Docker 部署](#docker-部署)，上游同步见 [跟上游同步](#跟上游同步)。
-> 其余功能、文档、截图均来自上游，未做改动。
+# CreditDaddy
 
 **AI 编程工具多账号本地管理 + 每日积分自动领取（领鸡蛋）助手：Qoder · WorkBuddy · ZCode · mirasim · 妙手 · Trae · MiniMax · ModelScope · 豆包 Doubao · 讯飞 Loomy · DuMate 百度搭子 · QwenWork 千问办公 · QuWork · AutoClaw 智谱澳龙 · Meoo 秒悟 · CrowLLM · Antigravity 反重力（独立登录查额度），集成 10Router 额度总览、用量同步与账号会话额度卡（Token Harbor / 小米 MiMo / River / ModelScope 魔搭 / LongCat）**
 
@@ -34,44 +27,12 @@
 
 </div>
 
+> **本仓库说明**：基于上游 [techysy/CreditDaddy](https://github.com/techysy/CreditDaddy) 同步，仅额外增加 **ntfy 签到结果推送**（`src/notify.js`，钩在 `src/checkin.js`）。Dockerfile、镜像工作流与其余功能均来自上游。设置环境变量 `CREDITDADDY_NTFY_URL`（可选 `CREDITDADDY_NTFY_TOKEN`）即启用，详见[方式四：Docker 容器镜像](#方式四docker-容器镜像)。
+>
+> 同步上游：`git fetch upstream && git merge upstream/main`（冲突通常只在 `src/checkin.js` 的 import、汇总钩子和 `src/notify.js`）。
+
 > 项目原名 **QoderDaddy**，v0.3.0 起更名为 CreditDaddy：数据目录自动从 `~/.qoderdaddy` 迁移到 `~/.creditdaddy`（旧目录保留），旧的 `QODERDADDY_HOME` / `QODERDADDY_PASSWORD` 环境变量与 QoderDaddy 导出文件仍可使用。
 > 架构参考 [WorkDaddy](https://github.com/babygoton/WorkDaddy)（本地守护进程 + Web 面板 + 数据全留本机 + 仅监听 127.0.0.1），签到能力移植自 [10router](https://github.com/techysy/10router) 的 qoderCheckin / codebuddyCheckin，并按 Qoder App 0.2.x、WorkBuddy 桌面端的真实协议补全。
-
-## Docker 部署
-
-镜像由本仓库 Actions 构建：`ghcr.io/lu8010252/checkin-hub:latest`（linux/amd64、linux/arm64）。
-
-```bash
-mkdir -p ~/creditdaddy && cd ~/creditdaddy
-# 放好 docker-compose.yml，改掉里面的 CREDITDADDY_PASSWORD
-docker compose up -d
-```
-
-打开 `http://服务器IP:47861`，用 `CREDITDADDY_PASSWORD` 登录。
-
-必要环境变量：
-
-| 变量 | 说明 |
-| --- | --- |
-| `CREDITDADDY_HOME` | 数据目录，镜像里固定 `/data`（挂卷） |
-| `CREDITDADDY_PASSWORD` | 面板访问密码 |
-| `CREDITDADDY_NTFY_URL` | 可选。签到有结果时推送到该 ntfy topic |
-| `CREDITDADDY_NTFY_TOKEN` | 可选。自建 ntfy 需要鉴权时填 |
-| `DUMATE_CLIENT_VERSION` | 可选。DuMate 双端签到用的桌面端版本号，默认 `1.0.102`；若日志提示「您当前版本无法参加此活动」，改成官方最新桌面端版本号即可 |
-
-推送格式：纯文本 `标题\n正文`，与常见 ntfy 客户端一致；只在「本轮有领取成功或失败」时推，全为「今日已领」时不打扰。每个领取成功的账号一行，格式为 `✅ 账号：+获得积分 单位，剩余 余额 单位`（读不到余额时省略剩余部分；拿不到积分数时只写「签到成功」，不会显示误导性的 +0）。
-
-## 跟上游同步
-
-```bash
-git remote add upstream https://github.com/techysy/CreditDaddy.git
-git fetch upstream
-git switch main
-git merge upstream/main     # 冲突通常只出现在 src/checkin.js 的 import 与汇总钩子处
-git push origin main        # 推送后 Actions 自动重建镜像
-```
-
-本仓库的自有改动：`Dockerfile`、`docker-compose.yml`、`src/notify.js`，以及 `src/checkin.js` 的签到汇总钩子（`notifyCheckinResult(...)` 与通知用的剩余积分补读）和 `src/dumateClient.js` 的签到积分归因（用 `loginBonusInfo` 判重并回算本次所得），冲突时保留即可。
 
 ## 下载
 
@@ -87,6 +48,7 @@ git push origin main        # 推送后 Actions 自动重建镜像
 | 飞牛 fnOS | `CreditDaddy-FnOS-Window-<版本>-arm.fpk` | 桌面窗口入口（ARM） |
 | 飞牛 fnOS | `CreditDaddy-FnOS-<版本>-x86.fpk` | 独立全屏 / 兼容入口（x86） |
 | 飞牛 fnOS | `CreditDaddy-FnOS-<版本>-arm.fpk` | 独立全屏 / 兼容入口（ARM） |
+| Docker | `ghcr.io/lu8010252/checkin-hub` | 容器镜像（linux/amd64 + linux/arm64），由本仓库 CI 在推送 main 或打 `v*` tag 时构建推送；在上游镜像基础上额外带 ntfy 推送，详见[方式四](#方式四docker-容器镜像) |
 
 > macOS 安装包未做代码签名：首次打开请在「应用程序」里**右键 → 打开**，或在终端执行 `xattr -cr /Applications/CreditDaddy.app`。
 > 飞牛 fnOS 部署自动启用密码保护，首次安装在向导中设置密码，「应用设置」中可重置。
@@ -315,6 +277,25 @@ creditdaddy import backup.json [--password 密码] # 导入备份数据（兼容
 creditdaddy umid install            # Linux / fnOS 安装 Qoder 国际版设备身份组件
 creditdaddy help                    # 查看完整命令行帮助
 ```
+
+### 方式四：Docker 容器镜像
+
+镜像由本仓库 CI 在推送 `main` 或打 `v*` tag 时自动构建并推送到 [GHCR](https://github.com/lu8010252/checkin-hub/pkgs/container/checkin-hub)（`linux/amd64` + `linux/arm64` 双架构）；手动触发 `docker-publish` 工作流可先出 `sha-<短commit>` 标签验证。镜像里跑的是同一套 `bin/creditdaddy.js` 守护进程 + Web 面板（零外部依赖，只需 Node 运行时），并额外带上本仓库的 ntfy 签到推送。
+
+```bash
+docker run -d --name creditdaddy \
+  -p 47860:47860 \
+  -v creditdaddy-data:/data \
+  -e CREDITDADDY_PASSWORD='换成一个强口令' \
+  ghcr.io/lu8010252/checkin-hub:latest
+```
+
+- 面板：`http://<宿主机>:47860`；数据（accounts / state / settings / logs）落在卷 `/data`（即 `CREDITDADDY_HOME`），容器重建不丢账号。
+- **监听 `0.0.0.0` 时必须设 `CREDITDADDY_PASSWORD`**：未设访问密钥时任何能连到该端口的人都能读写账号 API（daemon 启动时会打警告）。
+- 只给本机用（不想暴露到局域网）可改为 `-p 127.0.0.1:47860:47860`。
+- 需要 `--host` / `--port` 时覆盖命令：`docker run ... ghcr.io/lu8010252/checkin-hub:latest daemon --host 0.0.0.0 --port 47860`。
+- 本机直接构建：`docker build -t creditdaddy .`（见仓库根 `Dockerfile`）。
+- **ntfy 签到推送（本仓库附加）**：加 `-e CREDITDADDY_NTFY_URL='https://ntfy.sh/your-topic'` 后，每轮签到有领取成功或失败时推送一条；自建 ntfy 需要鉴权时再加 `-e CREDITDADDY_NTFY_TOKEN='tk_xxx'`。推送体为纯文本 `标题\n正文`，不配置则不推送。
 
 ## 本地 HTTP API
 

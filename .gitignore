@@ -1,9 +1,6 @@
 node_modules/
-data/
 *.log
 .DS_Store
-__pycache__/
-*.pyc
 .v2c/
 .zcodeignore
 fnos-packaging/*.fpk

@@ -19,6 +19,7 @@ import {
   DUMATE_TOKEN_URL,
   DUMATE_LOGIN_BONUS_URL,
   DUMATE_LOGIN_BONUS_INFO_URL,
+  DUMATE_DEFAULT_VERSION,
   DUMATE_USER_INFO_URL,
   DUMATE_INVITE_GET_URL,
   DUMATE_INVITE_REDEEM_URL,
@@ -91,6 +92,10 @@ test('DuMate 每日登录积分签到：成功领取', async () => {
       assert.equal(init.method, 'POST');
       assert.equal(init.headers.csrftoken, '2026-11-13T05:16:00Z|user-1234567');
       assert.ok(init.headers.Cookie.includes('BDUSS='));
+      // 2026-12-22 实锤：缺 dumate-version / X-Dumate-Client-Type / riskContext 会回 410105
+      assert.ok(init.headers['dumate-version'], '应携带 dumate-version 头');
+      assert.equal(init.headers['X-Dumate-Client-Type'], 'desktop');
+      assert.deepEqual(JSON.parse(init.body), { riskContext: {} });
       return res(200, { code: 0, success: true, result: true });
     }
     throw new Error('unexpected url');
@@ -102,78 +107,24 @@ test('DuMate 每日登录积分签到：成功领取', async () => {
   assert.match(r.message, /已领取今日登录/);
 });
 
-test('DuMate 双端签到：今天已签过仍要调领取（PC 端可补领），无新增积分才报 already', async () => {
-  const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
-  let claimed = false;
-  const mockFetch = async (url) => {
-    if (url === DUMATE_LOGIN_BONUS_INFO_URL) {
-      return res(200, { code: 0, success: true, result: { totalTimes: 5, totalPoints: 5000, hasIssued: true, signInDays: [today] } });
-    }
-    if (url === DUMATE_LOGIN_BONUS_URL) { claimed = true; return res(200, { code: 0, success: true, result: true }); }
-    throw new Error('unexpected url');
-  };
-
-  const r = await checkinDumate({ meta: { cookieSiteSession: { cookie: COOKIE_HEADER } } }, { fetchImpl: mockFetch });
-  assert.equal(claimed, true, 'hasIssued 不代表 PC 端份额已领，仍应调 loginBonus');
-  assert.equal(r.status, 'already');
-  assert.equal(r.claimedAmount, 0);
-  assert.equal(r.streakDays, 5);
-  assert.match(r.message, /连签 5 天/);
-});
-
-test('DuMate 双端签到：手机端已领 200，PC 端补领剩余 300（riskContext 随请求带上）', async () => {
-  let calls = 0;
-  let body;
+test('DuMate 签到：loginBonusInfo 显示今日已签（hasIssued=true）时直接返回 already，不发 POST', async () => {
+  let postCalled = false;
   const mockFetch = async (url, init) => {
     if (url === DUMATE_LOGIN_BONUS_INFO_URL) {
-      calls += 1;
-      return res(200, { code: 0, success: true, result: { totalTimes: calls === 1 ? 5 : 5, totalPoints: calls === 1 ? 200 : 500, hasIssued: true, signInDays: [] } });
+      assert.equal(init.method, 'GET');
+      assert.ok(init.headers['dumate-version']);
+      return res(200, { code: 0, success: true, result: { totalTimes: 20, totalPoints: 10000, hasIssued: true } });
     }
-    if (url === DUMATE_LOGIN_BONUS_URL) { body = JSON.parse(init.body); return res(200, { code: 0, success: true, result: true }); }
-    throw new Error('unexpected url');
-  };
-
-  const r = await checkinDumate({ meta: { cookieSiteSession: { cookie: COOKIE_HEADER } } }, { fetchImpl: mockFetch });
-  assert.equal(r.status, 'checked-in');
-  assert.equal(r.claimedAmount, 300, 'PC 端补领的是差额');
-  const rc = body.riskContext;
-  assert.ok(rc, 'loginBonus 必须带 riskContext');
-  assert.equal(rc.app, 'universe');
-  assert.equal(rc.js_env, 'h5');
-  assert.equal(rc.ver, '1.0.102', '桌面端版本号（手机端 1.18.0 会被判旧版拒绝）');
-  assert.match(rc.c, /^[0-9a-f]{64}$/);
-  assert.ok(rc.ua.includes('Chrome'));
-});
-
-test('DuMate 签到：风控人机校验（HTTP 206 + tri_cap）报可操作错误', async () => {
-  const mockFetch = async (url) => {
-    if (url === DUMATE_LOGIN_BONUS_INFO_URL) {
-      return res(200, { code: 0, success: true, result: { totalTimes: 0, totalPoints: 0, hasIssued: false, signInDays: [] } });
+    if (url === DUMATE_LOGIN_BONUS_URL) {
+      postCalled = true;
+      return res(200, { code: 0, success: true, result: true });
     }
-    if (url === DUMATE_LOGIN_BONUS_URL) return res(206, { tri_cap: true, tri_reason: 'risk' });
-    throw new Error('unexpected url');
+    throw new Error('unexpected url: ' + url);
   };
   const r = await checkinDumate({ meta: { cookieSiteSession: { cookie: COOKIE_HEADER } } }, { fetchImpl: mockFetch });
-  assert.equal(r.status, 'failed');
-  assert.match(r.error, /风控/);
-});
-
-test('DuMate 签到：用 loginBonusInfo 累计积分差还原本次所得', async () => {
-  let calls = 0;
-  const mockFetch = async (url) => {
-    if (url === DUMATE_LOGIN_BONUS_INFO_URL) {
-      calls += 1;
-      // 领取前累计 2000 / 2 天，领取后 3000 / 3 天
-      return res(200, { code: 0, success: true, result: { totalTimes: calls + 1, totalPoints: calls === 1 ? 2000 : 3000, hasIssued: calls > 1, signInDays: [] } });
-    }
-    if (url === DUMATE_LOGIN_BONUS_URL) return res(200, { code: 0, success: true, result: true });
-    throw new Error('unexpected url');
-  };
-
-  const r = await checkinDumate({ meta: { cookieSiteSession: { cookie: COOKIE_HEADER } } }, { fetchImpl: mockFetch });
-  assert.equal(r.status, 'checked-in');
-  assert.equal(r.claimedAmount, 1000);
-  assert.equal(r.streakDays, 2, 'streakDays 回签到前口径（调度器 checked-in 时 +1）');
+  assert.equal(r.status, 'already');
+  assert.equal(postCalled, false, '今日已签不应再发 POST loginBonus');
+  assert.ok(DUMATE_DEFAULT_VERSION);
 });
 
 test('DuMate 签到：罐里缺 bce-user-info → heal 补齐并回写账号库（persistCookieJar）', async () => {
@@ -358,6 +309,10 @@ test('DuMate 供应商登记与 10Router 映射一致性', () => {
   const impl = productImpl('dumate');
   assert.equal(typeof impl.checkin, 'function');
   assert.equal(typeof impl.quota, 'function');
+  // 面板 CHECKIN_PRODUCTS 必须含 dumate，否则产品页不出「立即领取 / 领取全部」与今日已领徽章
+  const panel = fs.readFileSync(new URL('../src/panel.html', import.meta.url), 'utf8');
+  const m = panel.match(/const CHECKIN_PRODUCTS = new Set\(\[([^\]]*)\]\)/);
+  assert.ok(m && /'dumate'/.test(m[1]), 'panel.html 的 CHECKIN_PRODUCTS 必须含 dumate');
 });
 
 test('DuMate 积分明细 quota_overview 真实解析', async () => {

@@ -363,7 +363,7 @@ const PRODUCTS = {
   },
   // AutoClaw（智谱澳龙 / AutoGLM 桌面端）：国际版 autoclaw（Z.AI OAuth）+ 国内版 autoclaw-cn
   // （+86 短信码）两套独立账号体系，一个产品页。凭据 = 账号 JWT（access 约 24h）+ 轮换 rt。
-  // 签到 = /asset-operation/api/v2/checkin/claim（服务端按天幂等，已领日回 items[].replayed）；额度 = 纯积分账面（无总量无重置窗，
+  // 签到 = task-complete 领取每日签到积分（服务端幂等）；额度 = 纯积分账面（无总量无重置窗，
   // 读不到就报错，绝不报 0）。刷新纪律见 autoclawClient.js 文件头：本机快照优先、CD 只兜底代刷。
   // 整条线只读收割本机 auth.json，不做换号（switchTo 固定报错给指引）。
   autoclaw: {
