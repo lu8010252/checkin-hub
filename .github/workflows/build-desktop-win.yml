@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Extract changelog for this version
         id: changelog
@@ -46,9 +46,9 @@ jobs:
             echo "| fnOS / NAS | \`CreditDaddy-FnOS-${VERSION}-x86.fpk\` / \`CreditDaddy-FnOS-${VERSION}-arm.fpk\`(新标签页)、\`CreditDaddy-FnOS-Window-${VERSION}-*.fpk\`(桌面多窗口),在飞牛应用中心安装 |"
             echo "| Windows | \`CreditDaddy-Win-Setup-${VERSION}.exe\`(推荐,支持应用内检查更新) |"
             echo "| macOS | \`CreditDaddy-Mac-Setup-${VERSION}-arm64.dmg\`(Apple 芯片)/ \`CreditDaddy-Mac-Setup-${VERSION}-x64.dmg\`(Intel),未公证,首次右键打开 |"
-            echo "| npm CLI | \`npm i -g creditdaddy@${VERSION}\` |"
+            echo "| npm 离线包 | \`creditdaddy-${VERSION}.tgz\`（\`npm i -g ./creditdaddy-${VERSION}.tgz\`，需 Node.js ≥ 22.5） |"
             echo
-            echo "校验和见 [SHA256SUMS-desktop.txt](https://github.com/$GITHUB_REPOSITORY/releases/download/${GITHUB_REF_NAME}/SHA256SUMS-desktop.txt) / [SHA256SUMS-fpk.txt](https://github.com/$GITHUB_REPOSITORY/releases/download/${GITHUB_REF_NAME}/SHA256SUMS-fpk.txt) / [SHA256SUMS-mac.txt](https://github.com/$GITHUB_REPOSITORY/releases/download/${GITHUB_REF_NAME}/SHA256SUMS-mac.txt)。"
+            echo "校验和见 [SHA256SUMS-desktop.txt](https://github.com/$GITHUB_REPOSITORY/releases/download/${GITHUB_REF_NAME}/SHA256SUMS-desktop.txt) / [SHA256SUMS-fpk.txt](https://github.com/$GITHUB_REPOSITORY/releases/download/${GITHUB_REF_NAME}/SHA256SUMS-fpk.txt) / [SHA256SUMS-mac.txt](https://github.com/$GITHUB_REPOSITORY/releases/download/${GITHUB_REF_NAME}/SHA256SUMS-mac.txt) / [creditdaddy-${VERSION}.tgz.sha256](https://github.com/$GITHUB_REPOSITORY/releases/download/${GITHUB_REF_NAME}/creditdaddy-${VERSION}.tgz.sha256)。"
             if [ -n "$PREV_TAG" ]; then
               echo
               echo "Full Changelog: https://github.com/$GITHUB_REPOSITORY/compare/${PREV_TAG}...${GITHUB_REF_NAME}"
@@ -56,25 +56,32 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Create release
+      - name: Create or update release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_NOTES: ${{ steps.changelog.outputs.notes }}
         run: |
-          gh release view "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 || \
+          if gh release view "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            # 其他并行 workflow（fpk / linux-server / npm-pack）可能抢先建出带占位 note 的 Release；
+            # 这里统一用从 CHANGELOG.md 提取的正式 Release note 覆盖回去。
+            gh release edit "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" \
+              --title "CreditDaddy ${{ github.ref_name }}" \
+              --notes "$RELEASE_NOTES"
+          else
             gh release create "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" \
               --title "CreditDaddy ${{ github.ref_name }}" \
               --notes "$RELEASE_NOTES"
+          fi
 
   build-mac:
     runs-on: macos-latest
     needs: [create-release]
     if: always()
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
 
@@ -82,11 +89,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p desktop/server
-          cp -r bin src package.json announcements.json README.md CHANGELOG.md desktop/server/
-          for f in CHANGELOG.en.md CHANGELOG.ja.md CHANGELOG.ko.md; do [ -f $f ] && cp $f desktop/server/; done; true
-          # #21 构建身份:打进 app,随 /api/status.build 与「同版本新构建」判定使用
-          node scripts/gen-build-info.js desktop/server/build.json
+          # 拷贝清单只维护在 scripts/stage-bundle.js（与本地打包同一入口，暂存后自检），不要再手写 cp -r
+          node scripts/stage-bundle.js desktop
 
       - name: Install desktop dependencies
         run: npm install --no-audit --no-fund
@@ -132,9 +136,9 @@ jobs:
     needs: [create-release]
     if: always()
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
 
@@ -142,11 +146,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p desktop/server
-          cp -r bin src package.json announcements.json README.md CHANGELOG.md desktop/server/
-          for f in CHANGELOG.en.md CHANGELOG.ja.md CHANGELOG.ko.md; do [ -f $f ] && cp $f desktop/server/; done; true
-          # #21 构建身份:打进 app,随 /api/status.build 与「同版本新构建」判定使用
-          node scripts/gen-build-info.js desktop/server/build.json
+          # 拷贝清单只维护在 scripts/stage-bundle.js（与本地打包同一入口，暂存后自检），不要再手写 cp -r
+          node scripts/stage-bundle.js desktop
           ls desktop/server/
 
       - name: Install desktop dependencies
