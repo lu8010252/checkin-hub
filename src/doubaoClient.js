@@ -20,6 +20,8 @@ import { t } from './i18n.js';
 
 const DETAIL_URL = 'https://www.doubao.com/alice/ug/campaign/v3/detail/';
 const CHECKIN_URL = 'https://www.doubao.com/alice/ug/campaign/landing/checkin';
+/** 订阅与额度管理页的「可用额度」（活动赠送额度逐包余额，issue #90） */
+const QUOTA_BALANCE_URL = 'https://www.doubao.com/alice/commerce/sale/subscription/quota_balance/detail/';
 /** 任务面板所属活动组（pc 端激励任务 v3；签到是其中的 daily_signin 任务） */
 const CAMPAIGN_GROUP = 'pc_incentive_task_mvp_v3';
 
@@ -203,18 +205,100 @@ async function buildRiskMessage(detail, accountId) {
 }
 
 /**
- * 签到状态 + 体验额度读数（detail 接口一次拿全）。uid 用于派生稳定设备指纹。
- * @returns {{ auth: boolean, code: number|string|null, checkin: { checkedIn: boolean, continuousDays: number, lastDate: string, rewardAmount: number }|null, totalAmount: number|null }}
+ * 解析豆包接口里的金额字段（支持数字及带千分位逗号/空白的字符串，如 "1,366"）。
+ * 无法解析时返回 null（绝不把 NaN 当 0，也不静默截断）。
+ */
+function parseDoubaoAmount(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[,\s\u00a0\uff0c]/g, '').trim();
+  if (!cleaned) return null;
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : null;
+}
+
+/** 将资源包 end_time 归一化为毫秒时间戳（兼容 10 位秒与 13 位毫秒；0/缺失视为无过期时间） */
+function itemExpiryMs(item) {
+  const raw = Number(item?.end_time);
+  if (!Number.isFinite(raw) || raw <= 0) return null;
+  return raw < 1e12 ? raw * 1000 : raw;
+}
+
+/**
+ * 体验额度余额（官方「设置 → 订阅与额度管理」页的「可用额度」口径，issue #90）。
+ *
+ * 活动 v3 detail 的 progress.total_amount 是「累计领取点数」，已消耗的部分不会扣减；
+ * 真实剩余额度来自 /alice/commerce/sale/subscription/quota_balance/detail/ 的
+ * data.total_remaining_amount（各资源包 remaining_amount 之和，单位与签到发放均为「点」）。
+ * 注意：余额 ≥ 1,000 时上游会返回带千分位逗号的字符串（如 "1,366"），直接 Number() 会变 NaN。
+ * 实测：累计领取 2600 点、已用 2200 点时，该接口返回 400，与官方界面一致；
+ *       混合「活动赠送额度」(566) + 「每日签到赠送」(800) 时返回 "1,366"。
+ *
+ * @returns {Promise<number|null>} 余额读数；接口失败/非 JSON 返回 null（不拿累计点数冒充余额）
+ */
+export async function fetchDoubaoQuotaBalance(cookie, uid = '', device = null, options = {}) {
+  const res = await postJson(apiUrl(QUOTA_BALANCE_URL, uid, device), cookie, { product_line: 'membership' }, device);
+  let body = null;
+  try { body = JSON.parse(await res.text()); } catch { return null; }
+  if (!body || typeof body !== 'object' || Number(body.code) !== 0) return null;
+  const data = body.data || {};
+  const now = Number.isFinite(options?.now) ? options.now : Date.now();
+  const totalRem = parseDoubaoAmount(data.total_remaining_amount);
+
+  const items = Array.isArray(data.groups)
+    ? data.groups.flatMap((g) => (Array.isArray(g?.items) ? g.items : []))
+    : [];
+  let allParsed = items.length > 0;
+  let hasExpired = false;
+  let allItemsSum = 0;
+  let unexpiredSum = 0;
+  for (const it of items) {
+    const total = parseDoubaoAmount(it?.total_amount);
+    if (total === null) {
+      allParsed = false;
+      break;
+    }
+    const used = parseDoubaoAmount(it?.used_amount) ?? 0;
+    const rem = Math.max(0, total - used);
+    allItemsSum += rem;
+    const expMs = itemExpiryMs(it);
+    if (expMs !== null && expMs <= now) {
+      hasExpired = true;
+    } else {
+      unexpiredSum += rem;
+    }
+  }
+
+  // 首选官方汇总字段；若汇总字段包含已过期的本地明细包，则改用未过期明细之和，避免虚高也不重复扣减
+  if (totalRem !== null) {
+    if (hasExpired && allParsed && allItemsSum === totalRem) {
+      return Math.max(0, unexpiredSum);
+    }
+    return Math.max(0, totalRem);
+  }
+  // 汇总字段缺失或无法解析时，退化为逐包未过期剩余（total - used）之和
+  if (!allParsed) return null;
+  return Math.max(0, unexpiredSum);
+}
+
+/**
+ * 签到状态 + 体验额度读数（detail 查签到状态，quota_balance/detail 查真实余额）。
+ * uid 用于派生稳定设备指纹。
+ * @returns {{ auth: boolean, code: number|string|null, checkin: { checkedIn: boolean, continuousDays: number, lastDate: string, rewardAmount: number }|null, totalAmount: number|null, totalEarned: number|null }}
  */
 export async function fetchDoubaoStatus(cookie, uid = '', device = null) {
   const res = await postJson(apiUrl(DETAIL_URL, uid, device), cookie, { campaign_group_code: CAMPAIGN_GROUP }, device);
   let body = null;
   try { body = JSON.parse(await res.text()); } catch { /* 非 JSON */ }
-  if (!body || typeof body !== 'object') return { auth: false, code: `HTTP ${res.status}`, checkin: null, totalAmount: null };
+  if (!body || typeof body !== 'object') return { auth: false, code: `HTTP ${res.status}`, checkin: null, totalAmount: null, totalEarned: null };
   const code = Number(body.code);
-  if (code === LOGIN_INVALID) return { auth: false, code, checkin: null, totalAmount: null };
+  if (code === LOGIN_INVALID) return { auth: false, code, checkin: null, totalAmount: null, totalEarned: null };
   const task = findCheckinTask(body);
   const c = task?.daily_checkin || {};
+  const totalEarned = Number(body.data?.progress?.total_amount) || 0;
+  // 余额接口失败不冒充成功，也不把累计领取点数当余额展示
+  const balance = await fetchDoubaoQuotaBalance(cookie, uid, device).catch(() => null);
   return {
     auth: true,
     code,
@@ -224,7 +308,8 @@ export async function fetchDoubaoStatus(cookie, uid = '', device = null) {
       lastDate: typeof c.last_checkin_date === 'string' ? c.last_checkin_date : null,
       rewardAmount: Number(c.reward?.reward_amount) || 0,
     } : null,
-    totalAmount: Number(body.data?.progress?.total_amount) || 0,
+    totalAmount: balance,
+    totalEarned,
   };
 }
 
@@ -283,7 +368,7 @@ export async function checkinDoubao(account, options = {}) {
     if (options?.localFallback !== false) {
       try {
         const { checkinDoubaoViaLocalClient, doubaoCdpFailHint } = await import('./doubaoLocal.js');
-        const localRes = await checkinDoubaoViaLocalClient(options);
+        const localRes = await checkinDoubaoViaLocalClient({ ...options, rewardAmount: st.checkin.rewardAmount || 200 });
         if (localRes?.status === 'checked-in' || localRes?.status === 'already') {
           return { ...base, ...localRes };
         }

@@ -43,6 +43,12 @@ contextBridge.exposeInMainWorld('creditdaddy', {
   openQuworkClient: () => ipcRenderer.invoke('open-quwork-client'),
   /** 打开本机 AutoClaw（智谱澳龙）客户端 @returns {Promise<{ok: boolean, error?: string}>} */
   openAutoclawClient: () => ipcRenderer.invoke('open-autoclaw-client'),
+  /** 打开本机 LobsterAI（有道龙虾）客户端 @returns {Promise<{ok: boolean, error?: string}>} */
+  openLobsteraiClient: () => ipcRenderer.invoke('open-lobsterai-client'),
+  /** 打开本机 Antigravity（反重力）客户端 @returns {Promise<{ok: boolean, error?: string}>} */
+  openAntigravityClient: () => ipcRenderer.invoke('open-antigravity-client'),
+  /** 打开本机办公小浣熊（商汤小浣熊）客户端 @returns {Promise<{ok: boolean, error?: string}>} */
+  openXiaohuanxiongClient: () => ipcRenderer.invoke('open-xiaohuanxiong-client'),
   /** 打开本机 WorkBuddy 客户端（flavor: 'cn' 国内版 WorkBuddy / 'intl' 国际版 WorkBuddyAI）@returns {Promise<{ok: boolean, error?: string}>} */
   openWorkbuddyClient: (flavor) => ipcRenderer.invoke('open-workbuddy-client', String(flavor || 'cn')),
   /** 打开本机 CodeBuddy IDE（flavor: 'cn' 国内版 CodeBuddy CN / 'intl' 国际版 CodeBuddy）@returns {Promise<{ok: boolean, error?: string}>} */
@@ -73,4 +79,12 @@ contextBridge.exposeInMainWorld('creditdaddy', {
   onCookieCaptured: (cb) => { const l = (_e, p) => cb(p); ipcRenderer.on('cookie-site:captured', l); return () => ipcRenderer.removeListener('cookie-site:captured', l); },
   /** Qoder 网页会话收割绑定完成（cb({bound})）：面板「缺网页会话」徽章即时消失 */
   onQoderWebSessionBound: (cb) => { const l = (_e, p) => cb(p); ipcRenderer.on('qoder-web-session:bound', l); return () => ipcRenderer.removeListener('qoder-web-session:bound', l); },
+  /** 把面板当前生效的主题推给桌面壳（验证码窗等壳内小窗按它渲染，和面板同一套视觉） */
+  setUiTheme: (theme) => ipcRenderer.send('ui:theme', String(theme || '')),
+  /** 打开本机数据目录（设置 → 备份与数据） */
+  openDataDir: () => ipcRenderer.invoke('open-data-dir'),
+  /** 读取开机自启状态（与托盘菜单同源） */
+  getAutoLaunch: () => ipcRenderer.invoke('get-auto-launch'),
+  /** 切换开机自启（与托盘菜单同源） */
+  setAutoLaunch: (enabled) => ipcRenderer.invoke('set-auto-launch', Boolean(enabled)),
 });

@@ -81,6 +81,7 @@ function jsonFor(url) {
       cookieSites: [], settings: {}, quotas: {}, todayByProduct: {}, scheduler: { zcode: { lastTick: null } },
       version: 'smoke', zcodeClient: null, workbuddyCurrentUid: null, catpawCurrentUid: null,
       qoderClient: null, traeClient: null, loomyClient: null, dumateClient: null, autoclawClient: null, minimaxClient: null,
+      lobsteraiClient: null, antigravityClient: null, xiaohuanxiongClient: null,
       zcodeCurrentUid: null, traeCurrentUid: null };
   }
   if (u.includes('/api/cookie-sites')) {
@@ -152,7 +153,7 @@ const unhandled = [];
 const sandbox = {
   console: { log(){}, warn(){}, error(m){ errors.push(String(m)); }, info(){}, debug(){}, table(){}, group(){} },
   document, fetch: fetchMock,
-  localStorage: { _s: {}, getItem(k){ return this._s[k] ?? null; }, setItem(k, v){ this._s[k] = String(v); }, removeItem(k){ delete this._s[k]; }, clear(){ this._s = {}; }, key(){ return null; }, get length(){ return 0; } },
+  localStorage: { _s: { qd_hidden_components: '[]', qd_comp_onboarded: '1' }, getItem(k){ return this._s[k] ?? null; }, setItem(k, v){ this._s[k] = String(v); }, removeItem(k){ delete this._s[k]; }, clear(){ this._s = {}; }, key(){ return null; }, get length(){ return 0; } },
   sessionStorage: { getItem(){ return null; }, setItem(){}, removeItem(){}, clear(){}, key(){ return null; }, get length(){ return 0; } },
   location: { href: 'http://127.0.0.1:47860/', origin: 'http://127.0.0.1:47860', protocol: 'http:', host: '127.0.0.1:47860', hostname: '127.0.0.1', port: '47860', search: '', pathname: '/', hash: '', reload(){}, assign(){}, replace(){} },
   history: { back(){}, forward(){}, pushState(){}, replaceState(){}, state: null },
@@ -311,9 +312,10 @@ const flush = () => new Promise((r) => setImmediate(() => setImmediate(() => set
     vm.runInContext('openClientDirsModal({ returnToSettings: true })', ctx);
     const box = elements.get('cfg-client-dirs');
     const dirsHtml = String((box || {})._innerHTML || '');
-    check((dirsHtml.match(/class="input cd-dir"/g) || []).length === 13,
-      '自定义安装目录弹窗输入框不是全量 13 条：' + (dirsHtml.match(/class="input cd-dir"/g) || []).length);
-    check(dirsHtml.includes('data-product="zcode"') && dirsHtml.includes('data-product="doubao"'),
+    check((dirsHtml.match(/class="input cd-dir"/g) || []).length === 16,
+      '自定义安装目录弹窗输入框不是全量 16 条：' + (dirsHtml.match(/class="input cd-dir"/g) || []).length);
+    check(dirsHtml.includes('data-product="zcode"') && dirsHtml.includes('data-product="xiaohuanxiong"')
+      && dirsHtml.includes('data-product="lobsterai"') && dirsHtml.includes('data-product="antigravity"'),
       '自定义安装目录首/末产品线输入框缺失');
     evalIn("state.acInviteDefault = 'CN5RTLJH';");
     vm.runInContext('syncAcInviteCfgBtn()', ctx);
@@ -389,8 +391,8 @@ const flush = () => new Promise((r) => setImmediate(() => setImmediate(() => set
   // 账号会话页：首屏就读不到（无旧数据可留）时不能渲染成「暂无可捕获的供应商」
   try { await run(`(async () => { state.cookieSites = []; state.view = 'free'; render(); })()`); }
   catch (e) { asserts.push('free 页抛错: ' + e.message); }
-  check(String((elements.get('free-pool-body') || {})._innerHTML || '').includes('读不到账号会话站点'),
-    '账号会话页读不到时仍显示空态');
+  check(String((elements.get('free-pool-body') || {})._innerHTML || '').includes('读不到网页会话站点'),
+    '网页会话页读不到时仍显示空态');
   // 产品页：读不到账号时不能显示「还没有账号，点添加」（账号像被删了）
   try { await run(`(async () => { state.view = 'qoder'; render(); })()`); }
   catch (e) { asserts.push('产品页拒绝场景抛错: ' + e.message); }

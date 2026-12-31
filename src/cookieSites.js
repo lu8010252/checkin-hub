@@ -60,6 +60,86 @@ export function parseTokenHarborQuota(html) {
   return { used, resetAt };
 }
 
+const TOKENHARBOR_FREE_TIER_URL = 'https://tokenharbor.ai/api/me/free-tier';
+
+function tokenHarborFreeTierUrl() {
+  if (process.env.CD_PROBE_TOKENHARBOR_FREE_TIER) return process.env.CD_PROBE_TOKENHARBOR_FREE_TIER;
+  if (process.env.CD_PROBE_TOKENHARBOR) {
+    try {
+      return new URL('/api/me/free-tier', process.env.CD_PROBE_TOKENHARBOR).toString();
+    } catch { /* fall through */ }
+  }
+  return TOKENHARBOR_FREE_TIER_URL;
+}
+
+/**
+ * Token Harbor `GET /api/me/free-tier` JSON → 免费额度读数。
+ * 2026-12 实测：dashboard SSR HTML 不再包含 `Free allowance`，改由前端请求此接口渲染；
+ * 口径与官方前端 bundle 对齐：`free_unavailable === true` → 100%（不可用），
+ * 否则取 `used_pct`（clamp 0..100），重置时间优先 `period_ends_at` 再回退 `reset_at`。
+ * @returns {{ used: number, resetAt: string|null } | null}
+ */
+export function parseTokenHarborFreeTier(data) {
+  let obj = data;
+  if (typeof obj === 'string') {
+    try { obj = JSON.parse(obj); } catch { return null; }
+  }
+  if (!obj || typeof obj !== 'object' || obj.ok !== true) return null;
+  let used = null;
+  if (obj.free_unavailable === true) {
+    used = 100;
+  } else if (obj.used_pct !== undefined && obj.used_pct !== null && obj.used_pct !== '' && Number.isFinite(Number(obj.used_pct))) {
+    used = Math.max(0, Math.min(100, Number(obj.used_pct)));
+  }
+  if (used === null) return null;
+  const rawReset = typeof obj.period_ends_at === 'string' && obj.period_ends_at
+    ? obj.period_ends_at
+    : (typeof obj.reset_at === 'string' && obj.reset_at ? obj.reset_at : null);
+  const resetAt = rawReset && Number.isFinite(Date.parse(rawReset)) ? rawReset : null;
+  return { used, resetAt };
+}
+
+/**
+ * 用会话 cookie 实时拉取 Token Harbor 免费额度（`GET /api/me/free-tier`）。
+ * 走 `fetchJsonRace`（跟随全局代理配置——Token Harbor 对大陆/港澳封锁）。
+ * @returns {Promise<{ok: boolean, authExpired?: boolean, reason?: 'invalid'|'no-match'|'http'|'network', status?: number, error?: string, quota?: {used: number, resetAt: string|null}, data?: object}>}
+ */
+export async function fetchTokenHarborFreeTier(cookie, { fetchImpl } = {}) {
+  const site = getSite('tokenharbor') || {
+    id: 'tokenharbor',
+    homeUrl: 'https://tokenharbor.ai',
+    probe: { url: 'https://tokenharbor.ai/dashboard' },
+  };
+  const url = tokenHarborFreeTierUrl();
+  const doFetch = fetchImpl || ((u, init) => fetchJsonRace(u, { headers: init.headers, method: 'GET', timeoutMs: 12000 }));
+  try {
+    const headers = {
+      ...dashboardHeaders(site),
+      Accept: 'application/json, text/plain, */*',
+      Cookie: String(cookie || ''),
+    };
+    const r = await doFetch(url, { headers });
+    if (r.status === 401 || r.status === 403) {
+      return { ok: false, authExpired: true, reason: 'invalid', status: r.status, error: `HTTP ${r.status}` };
+    }
+    if (r.status !== 200) {
+      return { ok: false, reason: 'http', status: r.status, error: `HTTP ${r.status}` };
+    }
+    let data = null;
+    if (typeof r.text === 'function') {
+      const text = await r.text();
+      try { data = JSON.parse(text); } catch { return { ok: false, reason: 'no-match', status: r.status, error: 'non-json' }; }
+    } else if (typeof r.json === 'function') {
+      data = await r.json();
+    }
+    const quota = parseTokenHarborFreeTier(data);
+    if (!quota) return { ok: false, reason: 'no-match', status: r.status, error: 'no-free-tier-field' };
+    return { ok: true, status: r.status, quota, data };
+  } catch (e) {
+    return { ok: false, reason: 'network', error: e?.message || String(e) };
+  }
+}
+
 export const COOKIE_SITES = [
   {
     id: 'tokenharbor',
@@ -68,8 +148,9 @@ export const COOKIE_SITES = [
     label: 'Token Harbor',
     loginUrl: 'https://tokenharbor.ai/login',
     homeUrl: 'https://tokenharbor.ai',
-    // 探测标记：由于 Token Harbor 的 dashboard 页面将 Free allowance 移至客户端动态组件中渲染，
-    // SSR 阶段只直出用户上下文（userEmail）。为兼顾 Node 探测与隐藏浏览器探针，满足其一即代表会话正常有效。
+    // 探测标记：由于 Token Harbor 的 dashboard 页面将 Free allowance 移至客户端动态组件中渲染
+    // （由前端请求 GET /api/me/free-tier），SSR 阶段只直出用户上下文（userEmail）。
+    // 为兼顾 Node 探测与隐藏浏览器探针，满足其一即代表会话正常有效；额度读数优先走 fetchTokenHarborFreeTier。
     probe: {
       url: 'https://tokenharbor.ai/dashboard',
       match: (html) => html.includes('Free allowance') || /userEmail[\\"]*:[\\"]*[^\\",]+@[^\\",]+/.test(html),
@@ -103,6 +184,21 @@ export const COOKIE_SITES = [
     },
     accountName: '小米 MiMo',
     hint: '登录后自动抓取 UID 与充值余额；推送到 10Router 显示余额卡片。',
+  },
+  {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    provider: 'deepseek',
+    label: 'DeepSeek',
+    loginUrl: 'https://platform.deepseek.com/usage',
+    homeUrl: 'https://platform.deepseek.com',
+    cookieUrls: ['https://platform.deepseek.com'],
+    // 凭据在 localStorage：userToken = {"value":"<token>","__version":"0"}，
+    // 身份信息在 __appKit_userInfo（缺失时回退 /auth-api/v0/users/current）。
+    storageKeys: ['userToken', '__appKit_userInfo'],
+    verify: 'api',
+    accountName: 'DeepSeek',
+    hint: '登录 platform.deepseek.com 后自动抓取充值余额与赠送余额（支持负余额展示）；推送 10Router 只带余额数字（负余额按 0 推送并标注欠费），令牌只存本机。',
   },
   {
     id: 'crowllm',
@@ -179,17 +275,24 @@ export const COOKIE_SITES = [
     name: '办公小浣熊',
     provider: 'xiaohuanxiong',
     label: '办公小浣熊积分余额',
-    loginUrl: 'https://office.xiaohuanxiong.com/home',
-    homeUrl: 'https://office.xiaohuanxiong.com',
+    // 2026-12-25 实测：office 子域已 308 永久跳到主域 /work/home（整站迁到裸域），
+    // 登录窗直接开主域，少一跳；老 URL 仍在 cookieUrls 里兼容历史会话。
+    loginUrl: 'https://xiaohuanxiong.com/work/home',
+    homeUrl: 'https://xiaohuanxiong.com/work/home',
     // ⚠ API 在裸域 xiaohuanxiong.com（office 子域只负责页面，拼错 307 跳登录像会话失效）；
     // token cookie 挂 .xiaohuanxiong.com 父域——cookieUrls 必须两个源都覆盖（issue #27 考古）。
     cookieUrls: ['https://office.xiaohuanxiong.com', 'https://xiaohuanxiong.com'],
     // 余额/签到 API 即探测：带对 cookie 返 200 JSON，错/缺返 401 code 200001
     verify: 'api',
-    // 鉴权主 cookie：SSO 回调后由 API 异步写回，收割时若还没落地则桌面壳轮询等它（8s 上限）
-    authCookieName: 'raccoon_token',
+    // 鉴权主 cookie：SSO 回调后由 API 异步写回，收割时若还没落地则桌面壳轮询等它（8s 上限）。
+    // ⚠️ 2026-12-25 真机实测：站点已把这枚 IAM JWT 改名为 `xhx_token`（老名 raccoon_token 不再写），
+    // 只等老名字会让新号「网页会话」捕获判成未登录——数组形式 = 任一命中即算拿到凭据。
+    authCookieName: ['xhx_token', 'raccoon_token'],
+    // hideFromWebPage：办公小浣熊已是完整产品线，登录线入口在其自身页「添加账号 → 网页版」，
+    // 网页会话页不再列出（API、捕获机制与已捕获账号保持全量，cookieSiteCapture 仍走本条目）。
     accountName: '办公小浣熊网页会话',
     hint: '登录 office.xiaohuanxiong.com 后自动抓取积分余额与四桶构成（每日/每月/奖励/加油包），并自动完成每日积分签到（阿里云滑块需人工时提示手动领取）；推送 10Router 只带积分数字，token 只存本机。',
+    hideFromWebPage: true,
   },
   {
     id: 'longcat',
@@ -420,6 +523,7 @@ export function isAutoGeneratedName(site, name) {
   const escaped = acc.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return (acc && new RegExp(`^${escaped}(\\(.+\\))?$`).test(n))
     || /^Xiaomi MiMo \(UID: .+\)$/.test(n)
+    || /^DeepSeek \(.+\)$/.test(n)
     || /^River AI \(.+\)$/.test(n)
     || /^ModelScope \(.+\)$/.test(n)
     || /^办公小浣熊( \(.+\))?$/.test(n);

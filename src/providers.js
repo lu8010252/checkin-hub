@@ -179,8 +179,8 @@ const PRODUCTS = {
   },
   workbuddy: {
     label: 'WorkBuddy',
-    // 国内版走 billing daily-checkin 签到；国际版无签到动作（原「活跃领取」线已删——
-    // 逐日主动打上游对话接口博资格的机制整体下线，workbuddy-intl 产品线本身保留，额度查看照常）
+    // 国内版与国际版（WorkBuddy AI 5.12.5+ 实测同协议每日签到有效）共用 checkinWorkbuddy；
+    // 原「活跃领取」对话博资格机制已下线。
     checkin: (account, ctx) => checkinWorkbuddy(account, ctx),
     quota: (account, ctx) => fetchWorkbuddyQuota(account, ctx),
     verify: async (account) => {
@@ -265,8 +265,8 @@ const PRODUCTS = {
   doubao: {
     label: '豆包',
     // 网页会话捕获线（issue #32）：凭据是 doubao.com 会话 cookie（meta.cookieSiteSession.cookie）。
-    // 每日签到 +200 额度（服务端幂等）；「额度」= 活动累计获得点数（progress.total_amount），
-    // 与其他产品线的套餐/积分口径不同，面板以独立产品页呈现。
+    // 每日签到 +200 额度（服务端幂等）；「额度」= 官方「订阅与额度管理」里的可用额度余额
+    // （quota_balance/detail 的 total_remaining_amount），不是活动累计领取点数（issue #90）。
     checkin: (account, ctx = {}) => checkinDoubao(account, ctx),
     quota: async (account) => {
       const cookie = account.meta?.cookieSiteSession?.cookie || account.token || account.cookie;
@@ -275,6 +275,11 @@ const PRODUCTS = {
       if (!st.auth) {
         const e = new Error('豆包会话已失效，请重新登录捕获');
         e.auth = true;
+        throw e;
+      }
+      if (st.totalAmount === null) {
+        const e = new Error('豆包可用额度读取失败，请稍后重试');
+        e.quotaUnavailable = true;
         throw e;
       }
       return {
@@ -401,6 +406,21 @@ const PRODUCTS = {
     quota: async (account, ctx) => {
       const bal = await fetchRaccoonBalance(account.token, { fetchImpl: ctx?.fetchImpl });
       if (!bal.ok) throw new Error(bal.error || '办公小浣熊余额读取失败');
+      // 顺带把上游「今日已领」权威状态落库（扫码线账号不走 reprobe，这条是它唯一的落库口）：
+      // 面板徽章与签到快路径都读 meta.xhxClaim，缺了它就只能等 10R 推送那一路才更新。
+      try {
+        const q = await fetchRaccoonClaimQualification(account.token, { fetchImpl: ctx?.fetchImpl });
+        if (q && !q.authExpired && q.status) {
+          const { withAccounts } = await import('./store.js');
+          const at = new Date().toISOString();
+          const claim = { status: q.status, businessDate: q.businessDate || null, points: q.points ?? null, at };
+          await withAccounts((list) => {
+            const cur = list.find((x) => x.id === account.id);
+            if (cur) cur.meta = { ...(cur.meta || {}), xhxClaim: claim };
+          });
+          if (account.meta && typeof account.meta === 'object') account.meta.xhxClaim = claim;
+        }
+      } catch { /* 资格端点异常不影响额度读数 */ }
       return { total: bal.balance, used: 0, remaining: bal.balance, parts: [] };
     },
     verify: async (account) => {

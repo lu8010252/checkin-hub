@@ -132,7 +132,7 @@ export const logger = {
 
 /**
  * 把各账号的失败结论压缩成「失败类型×次数」摘要，写进“全部失败”日志——
- * 网络抖动 / 验证码 / 额度 / 限流 / 拉黑 一眼可辨，不用再靠“有没有伴随 3012”去反推。
+ * 网络抖动 / 验证码 / 客户端指纹 / 额度 / 限流 / 拉黑 一眼可辨。
  * 三处网关共用同一口径；未知错误归入「上游错误」。
  */
 export function summarizeAttempts(attempted) {
@@ -141,7 +141,9 @@ export function summarizeAttempts(attempted) {
   for (const a of attempted) {
     const err = String(a && a.error ? a.error : '未知错误');
     let key;
-    if (a && a.captcha) key = '验证码被拒';
+    if (a && a.suspended) key = 'Start Plan 已停用';
+    else if (a && a.clientRejected) key = '客户端指纹被拒';
+    else if (a && a.captcha) key = '验证码被拒';
     else if (/验证码/.test(err)) key = '验证码被拒';
     else if (/拉黑|凭据失效|JWT|Token 彻底失效|401/.test(err)) key = '账号拉黑';
     else if (/额度耗尽|额度不足|已打标/.test(err)) key = '额度耗尽';
@@ -160,7 +162,7 @@ export function summarizeAttempts(attempted) {
  */
 // 除产品线标签外，失败摘要的桶标签（summarizeAttempts 产出，记进 {detail} 参数，形如「账号拉黑×2」）
 // 同样是运行期复合串，整串无法进词典，按子串替换。
-const ATTEMPT_BUCKETS = ['验证码被拒', '账号拉黑', '额度耗尽', '额度瞬时拒绝', '429 限流', '网络错误', '上游错误'];
+const ATTEMPT_BUCKETS = ['验证码被拒', '客户端指纹被拒', 'Start Plan 已停用', '账号拉黑', '额度耗尽', '额度瞬时拒绝', '429 限流', '网络错误', '上游错误'];
 
 function localizeEmbedded(text) {
   let out = text;
@@ -243,6 +245,36 @@ export function readArchiveJsonl({ day = null, limit = 2000 } = {}) {
  * process.exit()，不等的话回调根本没机会跑，今天的日志既不落盘也不归档。
  * 调用方不 await（测试里就是）也完全兼容，只是没人等它。
  */
+export function getArchiveDir() {
+  return archiveDir;
+}
+
+/**
+ * 手动清理历史归档日志（面板「备份与数据 → 清理历史日志」）：
+ * 只清理早于今天的 daemon-YYYY-MM-DD.(log|jsonl)(.gz)? 文件，绝不碰当天正在写入的流或其它文件。
+ */
+export function cleanupArchiveNow({ keepToday = true } = {}) {
+  if (!archiveDir) return { deleted: 0, freedBytes: 0 };
+  const today = ts().slice(0, 10);
+  let deleted = 0;
+  let freedBytes = 0;
+  try {
+    for (const name of fsSync.readdirSync(archiveDir)) {
+      const m = /^daemon-(\d{4}-\d{2}-\d{2})\.(?:log|jsonl)(\.gz)?$/.exec(name);
+      if (!m) continue;
+      if (keepToday && m[1] >= today) continue;
+      const f = path.join(archiveDir, name);
+      try {
+        const st = fsSync.statSync(f);
+        fsSync.unlinkSync(f);
+        deleted += 1;
+        freedBytes += st.size || 0;
+      } catch {}
+    }
+  } catch {}
+  return { deleted, freedBytes };
+}
+
 export function closeArchiveStream() {
   const prev = archiveStream;
   const prevJ = jsonlStream;

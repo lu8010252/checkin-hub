@@ -7,14 +7,14 @@
 **线上（已发布）版本的产物绝不能带用户可见的病**——发现发布后版本有用户可见异常时，正确动作是：**把该版本的 tag 前移（重切）到修复后的提交，触发 CI 重建并覆盖线上同名产物**。版本号本身**不动**：用户拿到的 `vX.Y.Z` 永远指向修复后的代码，不存在「装了带病的 X.Y.Z，得等下一个版本才有救」的窗口。
 
 - 新版本号只在使用者/维护者决定引入新内容节奏时前移，**不用来掩盖上一版的异常**；用「push 一个新版本号」替代重切，等于把带病版本永久留在架上，是错上加错。
-- npm 是一等例外：registry 不允许同版本重发且 unpublish 受限——npm 侧带病版本只能挂 deprecation 并在「发布备注」里写清差异，随下一个版本号自然汇合。
-- 撤回也是同一授权域：Release / tag 的删除、重建、npm 的 dist-tag 变更，与发布同级处理。
+- npm 渠道已改为通过 GitHub Actions（`build-npm-pack.yml`）产出离线 `.tgz` 包与 `.sha256` 校验文件随 Release 交付，不再执行在线 `npm publish`。
+- 撤回也是同一授权域：Release / tag 的删除、重建，与发布同级处理。
 
 ### 授权规则（硬规矩）
 
-**tag / Release 删除与创建 / npm publish，一律以维护者的明确指令为准**——任何工具链、脚本或 AI 协作者不得自行决定发版或撤回。修复与准备停在 main（版本号允许先行），用户确认后才执行 tag 与发布动作。
+**tag / Release 删除与创建，一律以维护者的明确指令为准**——任何工具链、脚本或 AI 协作者不得自行决定发版或撤回。修复与准备停在 main（版本号允许先行），用户确认后才执行 tag 与发布动作。
 
-**npm publish 单独授权（更硬的一条）**：`npm publish` **必须由维护者单独、显式地下命令才执行**——不得捆绑在 tag、push、Release 操作里顺手做，不得从「打包」「发版」「重新打包」等措辞里推断出 publish 授权。没有单独那句「发 npm」，就永远停在「不发布」。registry 同版本不可重发，误发的撤销成本远高于少发一步。
+**离线 npm 包说明**：原 `publish-npm.yml` 已移除，现由 `build-npm-pack.yml` 在打 `v*` tag 或手动 `workflow_dispatch` 时自动打包并校验 `creditdaddy-<version>.tgz` 及 `.sha256`。如未来需恢复在线发布，必须由维护者单独显式下令，不得捆绑在 tag、push、Release 操作里顺手做。
 
 ### 标准步骤
 
@@ -37,9 +37,9 @@
 
        git tag v1.2.0 && git push origin main --tags
 
-   触发 `build-fpk`（4 个 fpk 变体）和 `build-desktop-win`（Win/macOS 桌面版），
+   触发 `build-fpk`（4 个 fpk 变体）、`build-desktop-win`（Win/macOS 桌面版）和 `build-npm-pack`（离线 `creditdaddy-<version>.tgz` 与 `.sha256`），
    自动建 GitHub Release 并上传产物 + SHA256。
-5. **（可选）发 npm**：`npm publish`（包名 `creditdaddy`，CLI 直装）。**须维护者单独显式下令**，见上方授权规则——任何其他措辞（打包 / 发版 / 重新打包 / 推 tag）都不构成 publish 授权。
+5. **离线 npm 包核对**：确认 Release 已附带 `creditdaddy-<version>.tgz` 与 `creditdaddy-<version>.tgz.sha256`（本地安装：`npm i -g ./creditdaddy-<version>.tgz`，需 Node.js ≥ 22.5）。不再执行在线 `npm publish`。
 
 ## 构建方式
 
@@ -72,12 +72,12 @@ fnOS 应用中心 → 手动安装 → 选择 fpk。会自动安装依赖应用 
 
 ## 安装后
 
-1. **面板访问密码**：安装向导里设置（至少 6 位、不含空格），存于 <数据目录>/panel_key（0600，不写日志）。
-   打开面板时输入它；忘了可以在 fnOS「应用设置」里重设（保存后服务自动重启）。
+1. **面板访问密码**：安装向导里设置（至少 8 位、不含空格），存于 <数据目录>/panel_key（0600，不写日志）。
+   打开面板时输入它；忘了可以在 fnOS「应用设置」里重设（保存后服务自动重启，并覆盖面板内单独设置的密码）。
    从 0.6.0 及更早版本升级的用户：旧版的密码是随机生成的，升级向导里可以直接设置一个新密码（留空则保留原密码）
 2. 桌面出现 CreditDaddy 图标（面板端口 47860）：标签页版在新标签页打开，窗口版在飞牛桌面窗口里打开
 3. 数据目录：@appdata/creditdaddy（账号 token 均只存本机）
-4. 服务监听 0.0.0.0:47860，所有 /api/* 需要 x-qd-key 头（或 ?key=）
+4. 服务监听 0.0.0.0:47860，所有 /api/* 只认 x-qd-key 请求头（`?key=` 传密已移除，不会进反代访问日志）
 
 ## 功能限制
 
