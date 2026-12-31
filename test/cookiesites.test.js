@@ -365,19 +365,26 @@ test('会话槽（会话池）：slot 随捕获落 meta.cookieSlot；同身份�
       assert.equal(bad.status, 200);
       assert.equal(bad.body.accountId, id1, '越界槽号归 1，与槽 1 原位轮换');
 
-      // 槽 7（旧上限内的合法号，现退役）→ 同样归 1：上限 6 由 daemon 与桌面壳双侧守卫
-      const s7 = await call('POST', '/api/cookie-sites/tokenharbor/capture', {
-        cookie: 'alive=1', slot: 7, diag: { cookieCount: 1 },
+      // 槽 6/9 合法（会话池默认展示 5 个，可手动点「添加会话槽」展开到 9）；槽 10 越界归 1
+      const s6 = await call('POST', '/api/cookie-sites/tokenharbor/capture', {
+        cookie: 'alive=1', slot: 6, diag: { cookieCount: 1 },
         probeHtml: '<html>yang@a.com <h1>Free allowance 40%</h1></html>',
       });
-      assert.equal(s7.status, 200);
-      assert.equal(s7.body.accountId, id1, '槽 7 越界归 1（上限 6，2026-11-19 用户定版）');
+      assert.equal(s6.status, 200);
+      assert.notEqual(s6.body.accountId, id1, '槽 6 合法（手动添加槽上限 9）');
+
+      const s10 = await call('POST', '/api/cookie-sites/tokenharbor/capture', {
+        cookie: 'alive=1', slot: 10, diag: { cookieCount: 1 },
+        probeHtml: '<html>yang@a.com <h1>Free allowance 40%</h1></html>',
+      });
+      assert.equal(s10.status, 200);
+      assert.equal(s10.body.accountId, id1, '槽 10 越界归 1（上限 9）');
 
       // GET /api/cookie-sites 回显槽号（槽 1 缺省也显式回 1，面板徽章零特判）
       const sites = await call('GET', '/api/cookie-sites');
       const row = sites.body.sites.find((x) => x.id === 'tokenharbor');
       const slots = row.accounts.map((a) => a.cookieSlot).sort();
-      assert.deepEqual(slots, [1, 2, 3], '槽号回显（槽 1 无标记行回 1；越界轮换未增行）');
+      assert.deepEqual(slots, [1, 2, 3, 6], '槽号回显（槽 1 无标记行回 1；越界轮换未增行，槽 6 保留）');
     } finally {
       await new Promise((r) => server.close(r));
     }
@@ -456,6 +463,83 @@ test('网页会话账号「刷新积分」（/quota 端点）走重探语义：l
   }
 });
 
+// ── Token Harbor 客户端渲染回归（2026-12：SSR 仅含 userEmail，额度来自 /api/me/free-tier）──
+test('Token Harbor SSR 无 Free allowance 时，capture/reprobe/quota 走 /api/me/free-tier 正确落库与返回', async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'creditdaddy-th-api-'));
+  await fs.writeFile(path.join(home, 'settings.json'), JSON.stringify({ panelKey: '', panelKeyHash: '' }));
+  const resetAt = new Date(Date.now() + 4 * 86_400_000).toISOString();
+  let usedPct = 64;
+  const fake = http.createServer((req, res) => {
+    if (!req.headers.cookie?.includes('alive=1')) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end('{"ok":false}');
+      return;
+    }
+    if (req.url === '/api/me/free-tier') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, used_pct: usedPct, period_ends_at: resetAt }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<html><script>self.__next_f.push([1,"{\\"userEmail\\":\\"techysy@gmail.com\\"}"])</script><div>Balance $0.00</div></html>');
+  });
+  await new Promise((r) => fake.listen(0, '127.0.0.1', r));
+  const probePort = fake.address().port;
+  const savedHome = process.env.CREDITDADDY_HOME;
+  const savedProbe = process.env.CD_PROBE_TOKENHARBOR;
+  process.env.CREDITDADDY_HOME = home;
+  process.env.CD_PROBE_TOKENHARBOR = `http://127.0.0.1:${probePort}/dashboard`;
+  try {
+    const daemon = await import('../src/daemon.js');
+    const { server, port } = await daemon.startDaemon(0, '127.0.0.1');
+    try {
+      const call = (method, p, body) => new Promise((resolve, reject) => {
+        const req = http.request({ host: '127.0.0.1', port, path: p, method, headers: { 'Content-Type': 'application/json' } }, (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') }));
+        });
+        req.on('error', reject);
+        req.end(body ? JSON.stringify(body) : undefined);
+      });
+
+      // 捕获时隐藏窗提前返回仅含 userEmail 的 SSR HTML
+      const cap = await call('POST', '/api/cookie-sites/tokenharbor/capture', {
+        cookie: 'alive=1',
+        diag: { cookieCount: 1 },
+        probeHtml: '<html><script>self.__next_f.push([1,"{\\"userEmail\\":\\"techysy@gmail.com\\"}"])</script></html>',
+      });
+      assert.equal(cap.status, 200);
+      const accId = cap.body.accountId;
+
+      const sites = await call('GET', '/api/cookie-sites');
+      const thRow = sites.body.sites.find((s) => s.id === 'tokenharbor')?.accounts?.find((a) => a.id === accId);
+      assert.equal(thRow?.quota?.used, 64, '捕获后 /api/cookie-sites 必须立即返回免费额度 used');
+      assert.equal(thRow?.quota?.resetAt, resetAt, '捕获后 resetAt 必须来自 /api/me/free-tier');
+
+      // 模拟额度变更后重探与 /quota?live=1
+      usedPct = 0;
+      const rep = await call('POST', '/api/cookie-sites/tokenharbor/reprobe', { accountId: accId });
+      assert.equal(rep.status, 200);
+      assert.equal(rep.body.results[0].ok, true);
+      assert.equal(rep.body.results[0].quotaSnapshot?.used, 0);
+
+      const q = await call('GET', `/api/accounts/${accId}/quota`);
+      assert.equal(q.status, 200);
+      assert.equal(q.body.quota.remaining, 100);
+      assert.equal(q.body.quota.unit, '%');
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    process.env.CREDITDADDY_HOME = savedHome;
+    if (savedProbe === undefined) delete process.env.CD_PROBE_TOKENHARBOR;
+    else process.env.CD_PROBE_TOKENHARBOR = savedProbe;
+    fake.close();
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});
+
 // ── 会话池 persistKey 白名单与站点 id 全表一致性（2026-11-19 用户实测 MiMo 会话槽失效回归钉）──
 // desktop/main.js 的 IPC 校验正则必须认下 COOKIE_SITES 里每一个站点 id 构造出的分区名——
 // [a-z0-9]+ 少了连字符时，xiaomi-mimo 这类带连字符 id 的 persistKey 被静默判非法回落 null，
@@ -466,12 +550,12 @@ test('会话池 persistKey 白名单认下全部站点 id（含连字符）与�
   // 这里的字面量是两处 IPC 正则的镜像，改桌面壳时若不同步这里立刻红。
   // 白名单是「不透传任意值」的字符集闸，不是槽号校验器（槽号语义由构造侧保证）：
   // x-s10 这类歧义串会命中 id 段，但它构造出的分区与任何真实槽都不同名，读不到别的槽数据。
-  // 槽位上限 6（2026-11-19 用户定版「9 个太多了，6 个合适」）：桌面壳正则只收 -s2..s6
-  const re = /^cookie-site-[a-z0-9-]+-s[2-6]$|^cookie-site-[a-z0-9-]+$/;
+  // 会话池默认显示 5 个，手动点「添加会话槽」可扩到 9：桌面壳正则收 -s2..s9
+  const re = /^cookie-site-[a-z0-9-]+-s[2-9]$|^cookie-site-[a-z0-9-]+$/;
   const offenders = [];
   for (const site of COOKIE_SITES) {
     if (!re.test('cookie-site-' + site.id)) offenders.push(site.id + ' (槽1)');
-    for (const s of [2, 5, 6]) {
+    for (const s of [2, 5, 6, 9]) {
       if (!re.test('cookie-site-' + site.id + '-s' + s)) offenders.push(site.id + ' (槽' + s + ')');
     }
   }
@@ -482,12 +566,9 @@ test('会话池 persistKey 白名单认下全部站点 id（含连字符）与�
   assert.equal(re.test('cookie-site-../evil'), false);
   assert.equal(re.test(''), false);
   assert.equal(re.test('cookie-site-x'), true);
-  // 歧义串（x-s10 / x-s2-extra 等）会被 id 段吞掉而命中——无害：它们构造出的分区与任何
-  // 真实槽都不同名，读不到别的槽数据；槽号语义由构造侧（面板只从 COOKIE_SITES.id 拼 key）保证。
-  assert.equal(re.test('cookie-site-x-s10'), true, '歧义串命中无害；槽号上限由构造侧保证');
-  // s7/s9 歧义串被 id 段吞掉而命中——无害（同 x-s10：非真实槽名，读不到别的槽数据）；
-  // 槽 7-9 退役的语义由 daemon capture 端点（slot≤6 归 1）与面板构造侧（候选列表到 6）保证
-  assert.equal(re.test('cookie-site-x-s7'), true, '歧义串命中无害；槽 7 退役由 daemon/构造侧保证');
+  // s10 歧义串被 id 段吞掉而命中——无害（非真实槽名，读不到别的槽数据）；
+  // 上限 9 的语义由 daemon capture 端点（slot≤9 归 1）与面板构造侧（COOKIE_SLOT_MAX=9）保证
+  assert.equal(re.test('cookie-site-x-s10'), true, '歧义串命中无害；槽号上限由 daemon/构造侧保证');
 });
 
 // ── Meoo 快照保鲜（2026-11-19 用户实测「都是手动领取+手动刷新，没有定时刷新」回归钉）──

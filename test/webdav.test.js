@@ -264,11 +264,11 @@ test('B0 备份净化：Trae 私钥 / AutoClaw 与千问办公的轮换 RT 不�
 
 test('B1 备份构建：未配置地址 → NOT_CONFIGURED；口令短 → PASSWORD_REQUIRED；空账号 → EMPTY', async () => {
   await saveSettings({ webdav: undefined });
-  await assert.rejects(wd.backupToWebdav({ password: 'abcd' }), (e) => e.code === 'NOT_CONFIGURED');
+  await assert.rejects(wd.backupToWebdav({ password: 'abcd-1234' }), (e) => e.code === 'NOT_CONFIGURED');
   await saveSettings({ webdav: { url: 'http://127.0.0.1:1/', user: '', password: '', fileName: '' } });
   await assert.rejects(wd.backupToWebdav({ password: 'abc' }), (e) => e.code === 'PASSWORD_REQUIRED');
   await fs.writeFile(path.join(process.env.CREDITDADDY_HOME, 'accounts.json'), '[]');
-  await assert.rejects(wd.backupToWebdav({ password: 'abcd' }), (e) => e.code === 'EMPTY', '空账号库拒绝备份');
+  await assert.rejects(wd.backupToWebdav({ password: 'abcd-1234' }), (e) => e.code === 'EMPTY', '空账号库拒绝备份');
 });
 
 test('B2 配置保存：非法 URL 400；fileName 清洗；口令 undefined = 保留', async () => {
@@ -309,7 +309,7 @@ test('C1/D1 端到端：备份上传（加密信封）→ 正确口令恢复合�
     await saveSettings({ webdav: { url, user: 'u', password: 'p', fileName: 'backup.json', lastBackupAt: null } });
     await saveSettings({ autoCheckin: true, locale: 'en' });
 
-    const r = await wd.backupToWebdav({ password: 'abcd' });
+    const r = await wd.backupToWebdav({ password: 'abcd-1234' });
     assert.equal(r.accounts, 1);
     assert.ok(r.lastBackupAt, 'lastBackupAt 落盘');
     const cfg = await wd.loadWebdavConfig();
@@ -324,7 +324,7 @@ test('C1/D1 端到端：备份上传（加密信封）→ 正确口令恢复合�
     // 换个空账号库（模拟另一台机器）：恢复后账号合并进来、设置恢复、panelKey 不被覆盖
     await fs.rm(path.join(process.env.CREDITDADDY_HOME, 'accounts.json'), { force: true });
     await saveSettings({ autoCheckin: false, locale: 'zh-CN' });
-    const rr = await wd.restoreFromWebdav({ password: 'abcd' });
+    const rr = await wd.restoreFromWebdav({ password: 'abcd-1234' });
     assert.equal(rr.added, 1);
     assert.equal(rr.settingsRestored >= 2, true, 'autoCheckin / locale 应恢复');
     const s2 = JSON.parse(await fs.readFile(path.join(process.env.CREDITDADDY_HOME, 'settings.json'), 'utf8'));
@@ -346,10 +346,10 @@ test('C1/D1 端到端：备份上传（加密信封）→ 正确口令恢复合�
     // 没有口令
     await assert.rejects(wd.restoreFromWebdav({}), (e) => e.code === 'NEED_PASSWORD');
     // 恢复后账号回来了（用对口令重试）
-    const again = await wd.restoreFromWebdav({ password: 'abcd' });
+    const again = await wd.restoreFromWebdav({ password: 'abcd-1234' });
     assert.equal(again.added, 1);
     // 重复恢复：同 token 不重复建行（走续期或跳过，绝不会出现第二行）
-    const dup = await wd.restoreFromWebdav({ password: 'abcd' });
+    const dup = await wd.restoreFromWebdav({ password: 'abcd-1234' });
     assert.equal(dup.added, 0, '重复恢复不重复建行');
     assert.equal(dup.updated + dup.skipped, 1, '同 token 记为续期或跳过');
   } finally { s.srv.close(); }
@@ -361,15 +361,15 @@ test('C2 非备份格式 / 损坏文件 / 404 拒绝', async () => {
   try {
     await saveSettings({ webdav: { url, user: 'u', password: 'p', fileName: 'bad.json', lastBackupAt: null } });
     // 远端是别的工具的信封载荷（本工具认识的信封里装着无关 format）：拒
-    const alien = sealTransfer({ format: 'someone-else-backup', accounts: [] }, 'abcd');
+    const alien = sealTransfer({ format: 'someone-else-backup', accounts: [] }, 'abcd-1234');
     s.store.set('/creditdaddy/bad.json', { body: Buffer.from(JSON.stringify(alien)), authz: '' });
-    await assert.rejects(wd.restoreFromWebdav({ password: 'abcd' }), (e) => e.code === 'BAD_FORMAT');
+    await assert.rejects(wd.restoreFromWebdav({ password: 'abcd-1234' }), (e) => e.code === 'BAD_FORMAT');
     // 远端不是 JSON
     s.store.set('/creditdaddy/bad.json', { body: Buffer.from('garbage'), authz: '' });
-    await assert.rejects(wd.restoreFromWebdav({ password: 'abcd' }), (e) => e.code === 'BAD_FILE');
+    await assert.rejects(wd.restoreFromWebdav({ password: 'abcd-1234' }), (e) => e.code === 'BAD_FILE');
     // 404
     await saveSettings({ webdav: { url, user: 'u', password: 'p', fileName: 'missing.json', lastBackupAt: null } });
-    await assert.rejects(wd.restoreFromWebdav({ password: 'abcd' }), (e) => e.code === 'NOT_FOUND');
+    await assert.rejects(wd.restoreFromWebdav({ password: 'abcd-1234' }), (e) => e.code === 'NOT_FOUND');
     // 测试连接（配好了才走得到网络层）
     await saveSettings({ webdav: { url, user: 'u', password: 'p', fileName: 'backup.json', lastBackupAt: null } });
     assert.equal(await wd.testWebdav(), true);
@@ -383,17 +383,17 @@ test('C3 互通：WebDAV 恢复可吃迁移导出文件（仅账号）；备份�
     await fs.rm(path.join(process.env.CREDITDADDY_HOME, 'accounts.json'), { force: true });
     await saveSettings({ webdav: undefined });
     // 导出格式（creditdaddy-accounts）信封放到远端：WebDAV 恢复应恢复账号、跳过设置/状态
-    const alien = sealTransfer(buildExportPayload([normalizeAccountInput({ provider: 'zcode', token: 'zcode-token-c3-1' })]), 'abcd');
+    const alien = sealTransfer(buildExportPayload([normalizeAccountInput({ provider: 'zcode', token: 'zcode-token-c3-1' })]), 'abcd-1234');
     s.store.set('/creditdaddy/mix.json', { body: Buffer.from(JSON.stringify(alien)), authz: '' });
     await saveSettings({ webdav: { url, user: 'u', password: 'p', fileName: 'mix.json', lastBackupAt: null } });
-    const r = await wd.restoreFromWebdav({ password: 'abcd' });
+    const r = await wd.restoreFromWebdav({ password: 'abcd-1234' });
     assert.equal(r.added, 1);
     assert.equal(r.settingsRestored, 0, '导出文件不带设置');
     assert.equal(r.stateRestored, false, '导出文件不带状态');
 
     // 反向：备份文件（creditdaddy-backup 信封）走导入链路（/api/import 同款 parseImport）
-    const bak = sealTransfer(await wd.buildBackupPayload(), 'abcd');
-    const parsed = parseImport(bak, { password: 'abcd' });
+    const bak = sealTransfer(await wd.buildBackupPayload(), 'abcd-1234');
+    const parsed = parseImport(bak, { password: 'abcd-1234' });
     assert.equal(parsed.source, 'creditdaddy', '备份文件来源标 creditdaddy 而非 10router');
     assert.equal(parsed.accounts.length, 1);
     assert.equal(parsed.accounts[0].token, 'zcode-token-c3-1');
@@ -486,7 +486,7 @@ test('E daemon 路由：GET 脱敏回显 / PUT 校验 / 口令不回显', async 
     const fail = await fetch(`${base}/api/webdav/backup`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ password: 'abcd' }),
+      body: JSON.stringify({ password: 'abcd-1234' }),
     });
     assert.ok(fail.status === 502 || fail.status === 400, `不可达应 502/400，实得 ${fail.status}`);
   } finally { server.close(); }
@@ -526,5 +526,142 @@ test('G i18n：新词条四份词典 key 集一致（node --test 环境不跑 ch
     for (const l of ['ja', 'ko', 'zh-TW']) {
       assert.ok(k in dicts[l], `词条 ${JSON.stringify(k)} 缺 ${l} 词典`);
     }
+  }
+});
+
+test('H 自动备份配置校验：未配地址/短口令拒开、开启不回显口令、关闭自动清除口令', async () => {
+  const { saveWebdavConfig, loadWebdavConfig } = await import('../src/webdavBackup.js');
+  await saveWebdavConfig({ url: '', user: '', password: '', fileName: 'auto.json', autoBackup: 'off' });
+  await assert.rejects(() => saveWebdavConfig({ autoBackup: 'daily', autoBackupPassword: 'password123' }), (e) => e.code === 'NOT_CONFIGURED');
+  await saveWebdavConfig({ url: 'https://dav.example.com/dav/' });
+  await assert.rejects(() => saveWebdavConfig({ autoBackup: 'daily', autoBackupPassword: '123' }), (e) => e.code === 'PASSWORD_REQUIRED');
+  const on = await saveWebdavConfig({ autoBackup: 'daily', autoBackupPassword: 'password123' });
+  assert.equal(on.autoBackup, 'daily');
+  assert.equal(on.hasAutoPassword, true);
+  assert.equal('autoBackupPassword' in on, false, '脱敏视图绝不能回显自动备份口令');
+  assert.ok(on.autoBackupNextAt, '开启后应算出下次自动备份时间');
+  const off = await saveWebdavConfig({ autoBackup: 'off' });
+  assert.equal(off.autoBackup, 'off');
+  assert.equal(off.hasAutoPassword, false);
+  assert.equal(off.autoBackupNextAt, null);
+  const raw = await loadWebdavConfig();
+  assert.equal(raw.autoBackupPassword, '', '关闭自动备份应清除落盘口令');
+});
+
+test('I 历史归档日志清理：只清早于今天的归档，保留今天日志与无关文件', async () => {
+  const fsSync = (await import('node:fs')).default;
+  const { getArchiveDir, cleanupArchiveNow } = await import('../src/logger.js');
+  const dir = getArchiveDir();
+  assert.ok(dir, '测试环境应有归档目录');
+  const oldLog = path.join(dir, 'daemon-2020-01-01.log.gz');
+  const keepFile = path.join(dir, 'other-note.txt');
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const todayName = `daemon-${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}.log`;
+  const todayLog = path.join(dir, todayName);
+  fsSync.writeFileSync(oldLog, 'old');
+  fsSync.writeFileSync(keepFile, 'keep');
+  fsSync.writeFileSync(todayLog, 'today');
+  try {
+    const r = cleanupArchiveNow({ keepToday: true });
+    assert.ok(r.deleted >= 1, '应清理掉旧归档');
+    assert.equal(fsSync.existsSync(oldLog), false);
+    assert.equal(fsSync.existsSync(keepFile), true, '非本程序归档文件不得误删');
+    assert.equal(fsSync.existsSync(todayLog), true, '当天日志必须保留');
+  } finally {
+    for (const f of [oldLog, keepFile, todayLog]) { try { fsSync.unlinkSync(f); } catch {} }
+  }
+});
+
+test('J 并发安全：上传期间关闭自动备份或改配置，不会被旧快照覆盖（已删口令不复活）', async () => {
+  // 1) 构造一个在 PUT 时挂起、由外部放行的慢 WebDAV 服务
+  let releasePut = null;
+  let putEntered = null;
+  const putEnteredPromise = new Promise((r) => { putEntered = r; });
+  const srv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.method === 'MKCOL') {
+        res.writeHead(201);
+        res.end();
+        return;
+      }
+      if (req.method === 'PUT') {
+        const done = () => {
+          res.writeHead(201);
+          res.end();
+        };
+        if (releasePut) {
+          putEntered();
+          releasePut.promise.then(done, done);
+        } else {
+          done();
+        }
+        return;
+      }
+      res.writeHead(200);
+      res.end();
+    });
+  });
+  const url = await new Promise((resolve) => {
+    srv.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${srv.address().port}/`));
+  });
+  try {
+    await fs.writeFile(path.join(process.env.CREDITDADDY_HOME, 'accounts.json'), '[]');
+    await addTestAccount('zcode-token-concurrent-1');
+
+    // 场景 1：上传期间用户关闭自动备份（清空口令）并修改 user/password
+    await saveSettings({
+      webdav: {
+        url,
+        user: 'old-user',
+        password: 'old-password',
+        fileName: 'concurrent.json',
+        lastBackupAt: null,
+        autoBackup: 'daily',
+        autoBackupPassword: 'auto-secret-password',
+        autoBackupNextAt: '2027-01-01T00:00:00.000Z',
+        autoBackupLastError: null,
+      },
+    });
+    let resolvePut;
+    releasePut = { promise: new Promise((r) => { resolvePut = r; }) };
+    const upload1 = wd.backupToWebdav({ password: 'auto-secret-password' });
+    await putEnteredPromise;
+    await wd.saveWebdavConfig({ autoBackup: 'off', user: 'new-user', password: 'new-password' });
+    resolvePut();
+    const r1 = await upload1;
+
+    const after1 = await wd.loadWebdavConfig();
+    assert.equal(after1.autoBackup, 'off', '上传完成不得把自动备份重新打开');
+    assert.equal(after1.autoBackupPassword, '', '已删除的自动备份口令绝不能复活');
+    assert.equal(after1.autoBackupNextAt, null, '关闭后的调度时间不得被旧快照恢复');
+    assert.equal(after1.user, 'new-user', '上传期间修改的用户名必须保留');
+    assert.equal(after1.password, 'new-password', '上传期间修改的密码必须保留');
+    assert.equal(after1.lastBackupAt, r1.lastBackupAt, '同目标地址/文件名的 lastBackupAt 应正常更新');
+
+    // 场景 2：上传期间用户切换了 WebDAV 目标 URL，旧上传完成后不得污染新目标的 lastBackupAt
+    const putEntered2 = new Promise((r) => { putEntered = r; });
+    let resolvePut2;
+    releasePut = { promise: new Promise((r) => { resolvePut2 = r; }) };
+    const upload2 = wd.backupToWebdav({ password: 'auto-secret-password' });
+    await putEntered2;
+    await wd.saveWebdavConfig({ url: 'https://other-dav.example.com/dav/', fileName: 'other.json' });
+    await saveSettings({
+      webdav: {
+        ...(await wd.loadWebdavConfig()),
+        lastBackupAt: null,
+      },
+    });
+    resolvePut2();
+    await upload2;
+
+    const after2 = await wd.loadWebdavConfig();
+    assert.equal(after2.url, 'https://other-dav.example.com/dav/', '新 URL 必须保留');
+    assert.equal(after2.fileName, 'other.json', '新文件名必须保留');
+    assert.equal(after2.lastBackupAt, null, '旧目标上传完成不得误写新目标的 lastBackupAt');
+  } finally {
+    srv.close();
   }
 });

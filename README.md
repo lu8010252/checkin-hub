@@ -14,8 +14,8 @@
 [![Downloads](https://img.shields.io/github/downloads/techysy/CreditDaddy/total?label=%E4%B8%8B%E8%BD%BD&color=16a34a)](https://github.com/techysy/CreditDaddy/releases)
 [![npm](https://img.shields.io/npm/v/creditdaddy?label=npm&color=cb3837)](https://www.npmjs.com/package/creditdaddy)
 [![Platform](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20fnOS-6b7280)](#下载)
-[![Platform](https://img.shields.io/badge/%E5%85%A8%E5%B9%B3%E5%8F%B0%20%E5%AE%89%E8%A3%85-npm%20i%20--g%20creditdaddy-cb3837?logo=npm&logoColor=white)](#下载)
-[![Node](https://img.shields.io/badge/Node.js-%E2%89%A5%2020-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Platform](https://img.shields.io/badge/%E5%85%A8%E5%B9%B3%E5%8F%B0%20%E7%A6%BB%E7%BA%BF%E5%8C%85-creditdaddy%20.tgz-cb3837?logo=npm&logoColor=white)](#下载)
+[![Node](https://img.shields.io/badge/Node.js-%E2%89%A5%2022.5-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![License](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-AGPL--3.0%20(v1.8.1%E8%B5%B7)-a3552d)](LICENSE)
 
 [下载](#下载) · [架构](#%EF%B8%8F-架构) · [功能](#功能) · [10Router 集成](#10router-集成) · [产品线说明](#产品线说明) · [快速开始](#快速开始) · [HTTP API](#本地-http-api) · [相关项目](#-相关项目) · [贡献者致谢](#-贡献者致谢) · [许可证](#-许可证)
@@ -40,7 +40,7 @@
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| 全平台（安装包） | `npm i -g creditdaddy` | **任意平台**（Windows / macOS / Linux，x64 与 arm64 皆可），一行命令装成 `creditdaddy` 命令；也支持 `npx creditdaddy` 免安装试跑，详见[方式三](#方式三nodejs-cli--守护进程) |
+| 全平台（离线 npm 包） | `creditdaddy-<版本>.tgz` | **任意平台**（Windows / macOS / Linux，x64 与 arm64 皆可），下载后执行 `npm i -g ./creditdaddy-<版本>.tgz` 装成 `creditdaddy` 命令（需 Node.js ≥ 22.5；附 `.sha256` 校验文件），详见[方式三](#方式三nodejs-cli--守护进程) |
 | Windows | `CreditDaddy-Win-Setup-<版本>.exe` | 安装版（推荐） |
 | macOS（Apple Silicon） | `CreditDaddy-Mac-Setup-<版本>-arm64.dmg` | M1 及以后的芯片 |
 | macOS（Intel） | `CreditDaddy-Mac-Setup-<版本>-x64.dmg` | Intel 芯片 |
@@ -106,7 +106,7 @@
 ### WorkBuddy（腾讯 CodeBuddy 系）
 - **账号来源**：共享 CodeBuddy CLI / 插件凭据目录 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\`（macOS `~/Library/Application Support/CodeBuddyExtension/…`，Linux `~/.local/share/CodeBuddyExtension/…`）。按 Keycloak JWT 签发域名自动区分：`*.codebuddy.cn` / `*.workbuddy.cn` / `copilot.tencent.com` 识别为国内版，`*.codebuddy.ai` / `*.workbuddy.ai` 识别为国际版。
 - **签到与积分**：国内版调用 `/v2/billing/meter/daily-checkin` 领取积分并累计签到天数；调用 `/v2/billing/meter/get-user-resource` 查询循环额度与活动赠送包剩余量。
-- **国际版无签到**：国际版官方无签到接口（曾试过「每日有效对话保持活跃」路径，因服务端收紧识别已在 v1.8.1 下线）；积分获取走官方网页版定时任务（codebuddy.ai/agents），CreditDaddy 保留国际版的登录 / 额度 / 赠送包余量 / 到期提醒与 10Router 推送。
+- **国际版签到与 CodeBuddy IDE 入口**：WorkBuddy AI 5.12.5+ 实测与国内版同协议支持每日签到（原「活跃对话博资格」机制已在 v1.8.1 下线）；浏览器登录同时提供 WorkBuddy 国际版（`www.workbuddy.ai`）与 CodeBuddy 国际版（`www.codebuddy.ai`）独立入口，登录后可直接一键切换对应客户端。
 - **Token 续期与切号**：过期时自动通过 refreshToken 换发新 Token。若为客户端当前登录账号，会同步写回文件避免客户端掉线；切号时安全写入 `workbuddy-desktop.info` 并触发客户端热切换。
 
 ### ZCode（智谱 GLM / Z.ai）
@@ -114,12 +114,13 @@
 - **活动领取**：支持自动轮询可领活动（`billing/preview` → `billing/claim`，含 marketing/touch 投放发现）。支持免验证码直接领取，需验证码时桌面端通过隐藏窗口调度验证码 SDK（静默优先、高风险弹人工）；验证码两轮全拒后**指数退避**（30 分钟 → 6 小时封顶，防高频失败画像触发风控），手动领取不受限。支持**每日定时计划**（每天 HH:MM 到点自动开跑一轮领取窗口，面板开关即保存）。
 - **网络出口与客户端跟随**：接口校验客户端版本（注册表动态读取）。网络层支持配置专属代理（`zcode-net.json` 或 `HTTPS_PROXY`），支持「直连优先 / 代理优先」无缝切换。
 - **账号切换**：写回凭据并自动为各账号分配独立的 `deviceMid` 设备指纹，防止多账号设备关联风控。
+- **体验包接口已下架（2026-12-26）**：ZCode Start Plan 禁止把额度代理到非 ZCode 客户端，违规代理会导致账号被上游停用（3012）。本地补全接口 `/gateway/zcode/v1/messages` 与 `/api/zcode-gateway` 已移除；签到、活动领取、额度查询与用量同步照常可用。
 
 ### Qoder（国际版 / 国内版）
 - **国际版领取与设备风控**：Qoder 国际版服务端严格校验设备风控身份（`Cosy-MachineToken / Cosy-MachineCode / Cosy-MachineType`）。
 - **设备组件依赖**：风控凭据由本机已安装的 Qoder 客户端组件生成（每 50 分钟刷新）。每台设备每日限领一个国际版账号，列表靠前账号优先领取。
 - **Linux / fnOS 设备组件安装**：无客户端环境下，面板提供一键安装「设备身份组件」（或执行 `creditdaddy umid install`），自动从官方 `@qoder-ai/qodercli` 中提取 Linux x64 / arm64 UMID 核心组件。国内版不受风控限制，全部账号可正常签到。
-  > npm 全局安装的 Linux 用户同样适用：`sudo npm i -g creditdaddy && creditdaddy umid install`（组件落在数据目录 `qoder-umid/`，首次运行自动创建）。
+  > 使用离线 npm 包安装的 Linux 用户同样适用：`sudo npm i -g ./creditdaddy-<版本>.tgz && creditdaddy umid install`（组件落在数据目录 `qoder-umid/`，首次运行自动创建）。
 
 ### mirasim（原生 AI 编程开发环境）
 - **账号来源**：读取 `~/.mirasim/setting.json`，本地通过 `secret.key` 派生密钥解密 `mrs1:` AES-256-GCM 凭据，敏感 Token 绝不出机。
@@ -149,7 +150,7 @@
 - **账号来源**：两种方式——① 本机导入，读取 MiniMax Code 客户端的 `~/.minimax/auth/prod/cn/mcode-public/auth.json` 当前登录记录（明文文件，token 不出机）；② **浏览器登录**，走官方 OAuth 设备码授权（RFC 8628 + S256 PKCE），桌面版在内置隐私窗口打开 `account.minimax.cn/oauth-authorize` 完成授权，无需本机客户端。
 - **额度与签到**：查询积分余额（按「免费/活动」与「购买」拆分，带套餐名与到期）；每日签到领积分并累计连续天数。
 - **刷新轮换互斥的处理**：MiniMax 的 refreshToken 是一次性轮换的，本机客户端会独立刷新。为避免 CreditDaddy 用陈旧快照刷新触发 `invalid_grant`：本机导入账号在刷新前会从 `auth.json` 重读最新 refreshToken 对齐，刷新成功后再安全回写文件（仅客户端未运行时，运行中回写会作废客户端内存里的 token 故跳过）。浏览器登录拿到的是独立 `loginEpoch` 凭据链，不与本机客户端共用，从根上消除互斥。
-- **本地网关**：内置 Anthropic 兼容端点 `POST /gateway/minimax/v1/messages`，10Router 建 anthropic-compatible 节点指向即可把 MiniMax 当普通供应商调度；多账号轮换、401 自动刷新重试、429 冷却、SSE / JSON 流式透传、局域网 IP 白名单（与 ZCode 体验包接口同机制）。
+- **本地网关**：内置 Anthropic 兼容端点 `POST /gateway/minimax/v1/messages`，10Router 建 anthropic-compatible 节点指向即可把 MiniMax 当普通供应商调度；多账号轮换、401 自动刷新重试、429 冷却、SSE / JSON 流式透传、局域网 IP 白名单（局域网白名单免密直连）。
 
 ### 账号会话免费额度站点（配置驱动捕获框架）
 六家「凭据只存在于浏览器会话」的供应商共用一套配置驱动的账号会话捕获框架（`src/cookieSites.js` 站点表 + `src/externalQuota.js` 推卡 + 各站点 client）：面板「免费额度」页登录窗捕获，凭据只存本机账号库（桌面版下加密落盘），余额数字推 10Router 外部配额出卡。共同纪律：**余额接口即探测**（会话有效返 200 JSON、失效返 401）、就地重探免重登、死会话低频重试、载荷零凭据。
@@ -187,13 +188,11 @@
 > 本地守护进程 + 完整 Web 管理面板（浏览器里用，和桌面版界面一模一样）+ 全部产品线能力。
 > 桌面端只是额外套了一层 Electron 托盘壳，核心功能没有少。
 
-要求 **Node.js ≥ 20**（纯标准库实现，零外部 npm 运行时依赖）：
+要求 **Node.js ≥ 22.5**（纯标准库实现，零外部 npm 运行时依赖；SQLite 用量同步依赖内置 `node:sqlite`）：
 
 ```bash
-# 全局安装（任意平台：Windows / macOS / Linux，x64 / arm64）
-npm i -g creditdaddy
-# 或者免安装直接跑一次
-npx creditdaddy start
+# 从 Releases 下载 creditdaddy-<版本>.tgz（及 .sha256 校验文件）后全局离线安装
+npm i -g ./creditdaddy-<版本>.tgz
 
 # 后台启动（关掉终端也继续跑，默认 http://127.0.0.1:47860）
 creditdaddy start
@@ -204,9 +203,9 @@ creditdaddy daemon
 
 装完在浏览器打开 `http://127.0.0.1:47860` 就是管理面板。
 
-**Linux 怎么装 Node.js**：Node 官方为 `linux-x64` / `linux-arm64` 都提供预编译压缩包（[nodejs.org/download](https://nodejs.org/en/download)，**不需要编译、不挑发行版**），Debian / Ubuntu 也可用 [NodeSource](https://github.com/nodesource/distributions) 或发行版自带仓库；NAS / 容器里可用 `nodejs_v24` 这类社区应用包（fnOS 的 fpk 就是内置这一套）。已经能跑 `node -v` 就可以直接跳到 `npm i -g`。
+**Linux 怎么装 Node.js**：Node 官方为 `linux-x64` / `linux-arm64` 都提供预编译压缩包（[nodejs.org/download](https://nodejs.org/en/download)，**不需要编译、不挑发行版**），Debian / Ubuntu 也可用 [NodeSource](https://github.com/nodesource/distributions) 或发行版自带仓库；NAS / 容器里可用 `nodejs_v24` 这类社区应用包（fnOS 的 fpk 就是内置这一套）。已经能跑 `node -v`（≥ 22.5）就可以直接下载 `.tgz` 并 `npm i -g ./creditdaddy-<版本>.tgz`。
 
-> **关于 npm 的“平台”**：npm 包本身只是 JS 代码，是全平台通用的——`npm i -g creditdaddy` 在任何装了 Node ≥ 20 的系统上装的都是同一份包。所谓“平台差异”只在**可选的原生组件**上：本项目核心零依赖，只有两个平台相关能力（见下方表格），缺失时对应功能自动降级、不影响其余 6 条产品线。
+> **关于离线 npm 包的“平台”**：`.tgz` 包本身只是 JS 代码，是全平台通用的——在任何装了 Node ≥ 22.5 的系统上装的都是同一份包（不再执行在线 `npm publish`）。所谓“平台差异”只在**可选的原生组件**上：本项目核心零依赖，只有两个平台相关能力（见下方表格），缺失时对应功能自动降级、不影响其余 6 条产品线。
 
 **Linux 上各功能可用性**：
 
@@ -333,8 +332,8 @@ docker run -d --name creditdaddy \
 | `POST` | `/api/cookie-sites/:id/reprobe` | 用已存会话就地重探（身份 + 余额回填，免重登） |
 | `POST` | `/api/tenrouter/push-quota` | 立即向 10Router 推送一轮外部配额卡 |
 | `POST` | `/api/quota-refresh` | 10Router 卡面「刷新配额」回调（HMAC 签名 + 限流，凭据不出载荷） |
-| `GET` / `PUT` | `/api/{zcode,minimax,trae}-gateway` | 三个本地 Anthropic 兼容网关的配置与状态 |
-| `GET` | `/api/logs` | 查看环形内存日志（`?tag=MINIMAX-GW` / `?tag=ZCODE-GW` 可只看网关调用日志） |
+| `GET` / `PUT` | `/api/{minimax,trae}-gateway` | MiniMax / Trae 两个本地 Anthropic 兼容网关的配置与状态（ZCode 体验包接口已下架，见下方说明） |
+| `GET` | `/api/logs` | 查看环形内存日志（`?tag=MINIMAX-GW` / `?tag=TRAE-GW` 可只看网关调用日志） |
 | `POST` | `/api/export` / `/api/import` | 账号数据安全加密导出与导入 |
 
 ## 状态与记录说明
@@ -412,7 +411,7 @@ CreditDaddy/
 │   ├── zcodeAuth.js            # ZCode 登录授权流程
 │   ├── zcodeAutoClaim.js       # ZCode 自动领活动与验证码处理
 │   ├── zcodeClient.js          # ZCode 权益与配额请求
-│   ├── zcodeGateway.js         # ZCode 本机网关（额度 / 活动代理）
+│   ├── zcodeGateway.js         # ZCode 体验包接口已下架（2026-12-26，仅留下架存根）
 │   ├── zcodeLocal.js           # 本机 ZCode 会话切号（支持数据目录挪盘）
 │   └── zcrypto.js              # ZCode 本地凭据 AES-GCM 加解密
 └── test/                       # 自动化单元测试

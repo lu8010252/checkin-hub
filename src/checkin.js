@@ -8,14 +8,14 @@ import { productImpl } from './providers.js';
 import { productOf, PROVIDER_LABEL } from './constants.js';
 import { loadConfig as loadTenrouterConfig, startUsageSyncScheduler } from './tenrouter.js';
 import { startAutoclawResyncWatch } from './tenrouterAccounts.js';
-import { refreshContext } from './accounts.js';
+import { refreshContext, dedupeZcodeAccounts } from './accounts.js';
 import { zcodeAutoClaim } from './zcodeAutoClaim.js';
 import { traePrimaryIds } from './traeClient.js';
-import { clearQuotaMark } from './zcodeGateway.js';
 import {
   autoClaimEnabled, autoClaimUntil, enableAutoClaimFor, setAutoClaimEnabled,
   claimIntervalMin, claimWindowMin,
   dailyClaimPlan, markDailyClaimRan, weekSlotMinutes, nextWeeklyPlanRunAt,
+  xhxDailyPlan, markXhxDailyRan,
   warmZcodeAppVersion,
 } from './zcodeClient.js';
 import { warmWorkbuddyClientPath } from './workbuddyLocal.js';
@@ -34,6 +34,24 @@ export async function checkinIntervalMin() {
 const TICK_JITTER_MS = 10 * 60 * 1000;
 const ZCODE_JITTER_MS = 15 * 1000;
 const ZCODE_FIRST_DELAY_MS = 2 * 60 * 1000;
+
+// 豆包多账号轮签防风控（T-457 / issue #89，参考 dsh-connect-doubao-plus）：
+//   1) 同一轮内相邻豆包账号实际请求上游之间随机停顿 4–12s（单账号与 memo 跳过不停顿）；
+//   2) 任一账号命中 710010702（riskBlocked）后立即停签本轮剩余豆包账号，并落盘 15 分钟冷却；
+//   3) 自动轮单账号当天已累计风控 ≥3 次时不再重试（避免加重拦截）。
+// 手动单账号领取（onlyAccountId）不受持久化冷却与日上限拦截（同 zcodeAutoClaim manual 语义）。
+const DOUBAO_ACCOUNT_GAP_MIN_MS = 4000;
+const DOUBAO_ACCOUNT_GAP_MAX_MS = 12000;
+const DOUBAO_RISK_COOLDOWN_MS = 15 * 60 * 1000;
+const DOUBAO_AUTO_DAILY_RISK_LIMIT = 3;
+const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let sleepFn = defaultSleep;
+let randFn = () => Math.random();
+/** 测试用：注入轮签停顿 sleep 与随机函数，避免单测等待真实秒数 */
+export function _setCheckinSleepForTests(fn, rand) {
+  sleepFn = typeof fn === 'function' ? fn : defaultSleep;
+  randFn = typeof rand === 'function' ? rand : () => Math.random();
+}
 
 // 各产品「业务日」刷新时点（UTC+8）：Qoder 每日 10:00 放出/重置领取资格，其余产品按 00:00。
 // 签到日 = 对应时点起的日历日：dayKey(now, provider) = (now + (8 - 刷新小时)h) 的 UTC 日期
@@ -72,6 +90,9 @@ export async function getSchedulerInfo() {
       lastTick: zcodeLastTick,
       ticking: zcodeTicking,
       dailyPlan: zcodeDailyPlanInfo(),
+    },
+    xiaohuanxiong: {
+      dailyPlan: xhxDailyPlanInfo(),
     },
   };
 }
@@ -122,6 +143,84 @@ function clearDailyPlanTimers() {
   if (dailyPlanTimerHandle) clearTimeout(dailyPlanTimerHandle);
   dailyPlanTimerHandle = null;
   dailyPlanNextAt = null;
+}
+
+// ── 办公小浣熊每日定时签到时钟（1.9.0）──
+// 与 ZCode 的每日计划各走各的：同一份 zcode-net.json 的 xhxPlan 段；到点跑一轮「只含
+// xiaohuanxiong」的签到轮（scheduled: true，桌面壳有隐藏窗口验证码 provider 时静默/弹窗过
+// 滑块）。按本地时钟排，槽位已过（例如电脑刚开机）1h 内唤醒补跑一次，一天只触发一次。
+let xhxPlanTimerHandle = null;
+let xhxPlanNextAt = null;
+
+/** 小浣熊定时签到下一次触发时刻（展示用）：今天有槽未到点 → 今天到点；今天已过未跑 →
+ *  下一次（≤1h）唤醒补跑；今天已跑 → 明天同一时刻。enabled=false 时返回 null。 */
+export function xhxNextPlanRunAt(nowMs = Date.now()) {
+  const plan = xhxDailyPlan();
+  if (!plan.enabled) return null;
+  const slotMin = weekSlotMinutes(plan.time);
+  if (slotMin === null) return null;
+  const d = new Date(nowMs);
+  const today = localDayKey(nowMs);
+  if (plan.lastRunDay !== today) {
+    const todayTarget = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() + slotMin * 60_000;
+    return todayTarget > nowMs ? todayTarget : nowMs + 60 * 60 * 1000;
+  }
+  const tomorrow = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+  return tomorrow + slotMin * 60_000;
+}
+
+export function xhxDailyPlanInfo() {
+  const plan = xhxDailyPlan();
+  return { ...plan, nextRunAt: plan.enabled ? xhxPlanNextAt : null };
+}
+
+function clearXhxPlanTimers() {
+  if (xhxPlanTimerHandle) clearTimeout(xhxPlanTimerHandle);
+  xhxPlanTimerHandle = null;
+  xhxPlanNextAt = null;
+}
+
+/** 小浣熊每日定时签到到点动作（导出供回归测试直接驱动）：本业务日未跑过 → 记账并拉起
+ *  一轮只含 xiaohuanxiong 的签到轮（scheduled: true）。 */
+export async function runXhxScheduledCheckin(nowMs = Date.now()) {
+  const p = xhxDailyPlan();
+  const today = localDayKey(nowMs);
+  const now = new Date(nowMs);
+  const slotMin = weekSlotMinutes(p.time);
+  const due = p.enabled && slotMin !== null && (now.getHours() * 60 + now.getMinutes()) >= slotMin;
+  if (!due || p.lastRunDay === today) return null;
+  markXhxDailyRan(today);
+  logger.info('XHX-PLAN', '小浣熊每日定时签到 {t} 触发——开始一轮签到（需滑块时由桌面窗口完成）', { t: p.time });
+  return runCheckinTick({ product: 'xiaohuanxiong', skipIfCheckedToday: true, includeZcode: false, scheduled: true });
+}
+
+/** 小浣熊每日定时签到时钟：enabled 才排；到点时若本业务日还没跑过 → 拉起一轮
+ *  只含 xiaohuanxiong 的签到轮并记账。1h 钳制唤醒 + due 判定兜住槽位已过的补跑。 */
+function syncXhxPlanScheduler() {
+  clearXhxPlanTimers();
+  const plan = xhxDailyPlan();
+  if (!plan.enabled) return;
+  const nextAt = xhxNextPlanRunAt();
+  if (nextAt === null) return;
+  const delay = Math.min(Math.max(nextAt - Date.now(), 1000), 60 * 60 * 1000);
+  xhxPlanNextAt = new Date(nextAt).toISOString();
+  xhxPlanTimerHandle = setTimeout(() => {
+    xhxPlanTimerHandle = null;
+    xhxPlanNextAt = null;
+    try {
+      runXhxScheduledCheckin()
+        .catch((err) => logger.warn('XHX-PLAN', '小浣熊定时签到轮失败:{err}', { err: err?.message || err }));
+    } catch (err) {
+      logger.warn('XHX-PLAN', '小浣熊定时签到触发失败:{err}', { err: err?.message || err });
+    }
+    syncXhxPlanScheduler();
+  }, delay);
+  xhxPlanTimerHandle.unref?.();
+}
+
+/** 面板 / API 改了「小浣熊每日定时签到」后重排（与 refreshZcodeDailyPlan 同款对外入口）。 */
+export function refreshXhxDailyPlan() {
+  syncXhxPlanScheduler();
 }
 
 /** 每日计划时钟：enabled 才排；到点时若本业务日还没跑过 → 拉起一轮窗口并记账。
@@ -267,7 +366,6 @@ function runZcodeTick(accountIds, { force = false, manual = false } = {}) {
           if (!outcome) continue;
           if (outcome.status === 'checked-in' || outcome.status === 'partial') {
             claimedIds.push(account.id);
-            await clearQuotaMark(account.id);
           }
           results.push({ accountId: account.id, account: label, provider: 'zcode', status: outcome.status, message: outcome.message });
           const lastResult = { status: outcome.status, message: outcome.message, amount: 0, at: new Date().toISOString() };
@@ -368,9 +466,11 @@ async function runTickInner(opts) {
   // 自动轮（定时 / 引导 / CLI 全量）不碰小浣熊：上游强制每次过人机滑块，无人值守只会
   // 反复弹窗且无法完成；手动单领（onlyAccountId）与手动「领取全部」（manual）继续可用。
   const autoOnly = opts.manual !== true && !opts.onlyAccountId;
+  // scheduled:true = 用户自己排的「小浣熊每日定时签到」到点触发（checkin.js 的 xhxPlan 时钟），
+  // 它本来就是小浣熊专用的一轮，所以放行 autoOnly 的小浣熊排除。
   const accounts = allAccounts.filter(
     (a) => a.provider !== 'trae-intl'
-        && !(autoOnly && a.provider === 'xiaohuanxiong')
+        && !(autoOnly && a.provider === 'xiaohuanxiong' && !opts.scheduled)
         && (!opts.provider || a.provider === opts.provider)
         && (!opts.product || productOf(a.provider) === opts.product)
         && (!opts.onlyAccountId || a.id === opts.onlyAccountId)
@@ -392,6 +492,14 @@ async function runTickInner(opts) {
   const today = dayKey();
   const results = [];
   let deviceClaim = state?.deviceClaim?.day === today ? state.deviceClaim : null;
+  const doubaoToday = dayKey(Date.now(), 'doubao');
+  const doubaoRiskCounts = state?.doubaoRiskBlocked?.day === doubaoToday && typeof state.doubaoRiskBlocked.accounts === 'object' && state.doubaoRiskBlocked.accounts
+    ? state.doubaoRiskBlocked.accounts
+    : {};
+  const doubaoCoolActive = autoOnly && Number(state?.doubaoCooldownUntil) > Date.now();
+  let doubaoHitUpstream = false;
+  let doubaoStoppedByRisk = false;
+  let doubaoCooldownUntilToSet = null;
   // Trae 同机多账号：真机 deviceId 只给每个设备的首账号（其余走派生号），按全量账号顺序定
   const traePrimary = traePrimaryIds(allAccounts);
 
@@ -403,14 +511,51 @@ async function runTickInner(opts) {
     try {
       // LobsterAI 不按当天已签跳过：开屏登录礼（one_time_credit_reward）可能当天才挂出，
       // 跳过整个入口就永远探不到；每日签到自身有 claimedToday 门控，不会重复领取。
-      if (opts.skipIfCheckedToday && memo[account.id] === todayFor && account.provider !== 'lobsterai') {
+      // 小浣熊（2026-12-24 用户反馈「本日已领，点签到还是重复去签到」）：手动单领/领取全部
+      // 原本会跳过 state.json 的已签判断，而上游 prepare 在已领当天照样返回 code 0（12-25 实测），
+      // 于是每次都白弹一次滑块——改由 checkinXiaohuanxiong 的 setting_info 预检判已领（上游权威，
+      // 且能看见用户在官网手动领的那次）。本地记忆对小浣熊反而有害：1.9.0-test 期间
+      // 「滑块没过」也被记成已领（见下方 limited 分支），会把当天真实的可领状态挡死。
+      if (memo[account.id] === todayFor && account.provider !== 'lobsterai' && account.provider !== 'xiaohuanxiong'
+          && (opts.skipIfCheckedToday || opts.manual === true || opts.onlyAccountId)) {
         results.push({ accountId: account.id, account: label, provider: account.provider, status: 'already', memoized: true });
         continue;
       }
 
-      const ctx = { ...refreshContext(account, (message) => logger.info('CHECKIN', '{label}:{msg}', { label, msg: message })), traePrimaryIds: traePrimary };
+      if (account.provider === 'doubao') {
+        if (doubaoStoppedByRisk) {
+          results.push({ accountId: account.id, account: label, provider: account.provider, status: 'limited', riskBlocked: true, cooldownSkipped: true, message: tr('本轮豆包已触发官方风控，已暂停其余账号以避免连锁拦截') });
+          logger.info('CHECKIN', '{label} 本轮风控暂停跳过', { label });
+          continue;
+        }
+        if (doubaoCoolActive) {
+          results.push({ accountId: account.id, account: label, provider: account.provider, status: 'limited', riskBlocked: true, cooldownSkipped: true, message: tr('豆包处于风控冷却中，本轮自动签到已跳过（可稍后重试或单账号手动签到）') });
+          logger.info('CHECKIN', '{label} 本轮风控暂停跳过', { label });
+          continue;
+        }
+        const riskCount = Number(doubaoRiskCounts[account.id]) || 0;
+        if (autoOnly && riskCount >= DOUBAO_AUTO_DAILY_RISK_LIMIT) {
+          results.push({ accountId: account.id, account: label, provider: account.provider, status: 'limited', riskBlocked: true, cooldownSkipped: true, message: tr('今日该账号已连续触发豆包风控 {n} 次，自动轮不再重试', { n: riskCount }) });
+          logger.info('CHECKIN', '{label} 本轮风控暂停跳过', { label });
+          continue;
+        }
+        if (doubaoHitUpstream && !opts.onlyAccountId) {
+          const span = DOUBAO_ACCOUNT_GAP_MAX_MS - DOUBAO_ACCOUNT_GAP_MIN_MS + 1;
+          const gapMs = DOUBAO_ACCOUNT_GAP_MIN_MS + Math.floor(Math.max(0, Math.min(0.999999, randFn())) * span);
+          logger.debug('CHECKIN', '豆包轮签防风控停顿 {ms}ms', { ms: gapMs });
+          await sleepFn(gapMs);
+        }
+        doubaoHitUpstream = true;
+      }
+
+      const ctx = { ...refreshContext(account, (message) => logger.info('CHECKIN', '{label}:{msg}', { label, msg: message })), traePrimaryIds: traePrimary, ...(opts.scheduled ? { scheduled: true } : {}) };
       let outcome = await productImpl(account.provider).checkin(account, ctx);
       outcome = { accountId: account.id, account: label, provider: account.provider, unit: CHECKIN_UNIT[account.provider] || 'Credits', ...outcome };
+      if (account.provider === 'doubao' && outcome.riskBlocked) {
+        doubaoStoppedByRisk = true;
+        doubaoCooldownUntilToSet = Date.now() + DOUBAO_RISK_COOLDOWN_MS;
+        logger.warn('CHECKIN', '{label} 触发豆包风控，本轮停止后续豆包账号并冷却 15 分钟', { label });
+      }
       if (account.provider === 'qoder' && outcome.risk) {
         if (outcome.status === 'checked-in') {
           deviceClaim = { day: today, accountId: account.id, name: label };
@@ -428,6 +573,16 @@ async function runTickInner(opts) {
         account.meta = {
           ...(account.meta || {}),
           quotaSnapshot: { used: 0, total: outcome.balanceAfter, isCreditBalance: true, at: new Date().toISOString() },
+        };
+      }
+      // 小浣熊上游资格状态（setting_info / claim 结果）落 meta.xhxClaim：面板徽章与下次签到的
+      // 本地快路径都读它——「在官网领过」「滑块没过仍待领」两种情形由此区分（2026-12-25 反馈）。
+      if (outcome.claimState && typeof outcome.claimState === 'object') {
+        // 注意不能要求 account.meta 已存在：扫码/手动添加的账号 meta 为空，
+        // 加了守卫就等于这份状态永远落不了库（回归用例实测）
+        account.meta = {
+          ...(account.meta || {}),
+          xhxClaim: { ...outcome.claimState, at: new Date().toISOString() },
         };
       }
       account.lastResult = {
@@ -456,7 +611,13 @@ async function runTickInner(opts) {
         account.lastCheckin = account.lastCheckin || new Date().toISOString();
         logger.info('CHECKIN', '{label}:{msg}', { label, msg: outcome.message || '今日已领' });
       } else if (outcome.status === 'limited') {
-        memo[account.id] = todayFor;
+        // ⚠️ 「limited」在不同产品语义相反，绝不能一律记成「今天已办完」：
+        //  - Qoder / 小浣熊以外的本机限领：额度已被同机别的号领走 → 今天确实无事可做，记账；
+        //  - 办公小浣熊：limited = 阿里云滑块没过 / 需要人工，**积分根本没领到**。
+        //    1.9.0-test 把这里也记了账，配上「小浣熊同一天直接吃本地记忆」的跳过分支，
+        //    结果是滑块没过的那次点击之后，整天再点「立即签到」都直接回「今日已领」，
+        //    用户既领不到也看不出为什么（2026-12-25 用户实测反馈）。
+        if (account.provider !== 'xiaohuanxiong' && !outcome.cooldownSkipped) memo[account.id] = todayFor;
         logger.info('CHECKIN', '{label}:{msg}', { label, msg: outcome.message });
       } else if (outcome.status === 'no-activity') {
         logger.debug('CHECKIN', '{label}:{msg}', { label, msg: outcome.message || '当前无可领取的活动' });
@@ -483,13 +644,17 @@ async function runTickInner(opts) {
         if (updated.meta?.quotaSnapshot) {
           current.meta = { ...(current.meta || {}), quotaSnapshot: updated.meta.quotaSnapshot };
         }
+        if (updated.meta?.xhxClaim) {
+          current.meta = { ...(current.meta || {}), xhxClaim: updated.meta.xhxClaim };
+        }
       }
     });
     await withState((fresh) => {
-      // 只覆盖签到轮自己负责的两个键：state.json 里还有网关写的 zcodeGatewayExhausted，
-      // 拿本轮开头读到的旧快照整份落盘会把别人刚写的东西抹掉
+      // 只覆盖签到轮自己负责的两个键：state.json 里还有别处（如额度耗尽打标 zcodeGatewayExhausted）
+      // 写的键，拿本轮开头读到的旧快照整份落盘会把别人刚写的东西抹掉
       fresh.qoderDailyDone = memo;
       fresh.deviceClaim = deviceClaim;
+      if (doubaoCooldownUntilToSet !== null) fresh.doubaoCooldownUntil = doubaoCooldownUntilToSet;
     });
   }
 
@@ -501,21 +666,27 @@ async function runTickInner(opts) {
   const claimed = results.filter((r) => r.status === 'checked-in');
   const failed = results.filter((r) => r.status === 'failed');
   const none = results.filter((r) => r.status === 'no-activity');
-  const limited = results.filter((r) => r.status === 'limited');
-  const already = results.length - claimed.length - failed.length - none.length - limited.length;
+  const paused = results.filter((r) => r.cooldownSkipped === true);
+  const limited = results.filter((r) => r.status === 'limited' && !r.cooldownSkipped);
+  const already = results.length - claimed.length - failed.length - none.length - limited.length - paused.length;
   // 通知里带「剩余积分」：领取成功的账号优先用接口自带余额（balanceAfter），
   // 其余现场按产品 quota 读一次（只对本次真领取的账号，一天通常就几条；
   // 没配 ntfy 推送就不多做这些请求）。
   if (ntfyConfigured()) await attachRemaining(claimed, allAccounts);
   const totalCredits = claimed.reduce((sum, r) => sum + (r.claimedAmount || 0), 0);
-  const summaryKey = limited.length
-    ? '签到汇总：成功 {ok}（+{credits} Credits）、已领 {al}、本机限领 {limited}、无活动 {none}、失败 {fail}'
-    : '签到汇总：成功 {ok}（+{credits} Credits）、已领 {al}、无活动 {none}、失败 {fail}';
-  const summaryArgs = { ok: claimed.length, credits: totalCredits, al: already, limited: limited.length, none: none.length, fail: failed.length };
+  const summaryKey = limited.length && paused.length
+    ? '签到汇总：成功 {ok}（+{credits} Credits）、已领 {al}、本机限领 {limited}、风控暂停 {paused}、无活动 {none}、失败 {fail}'
+    : limited.length
+      ? '签到汇总：成功 {ok}（+{credits} Credits）、已领 {al}、本机限领 {limited}、无活动 {none}、失败 {fail}'
+      : paused.length
+        ? '签到汇总：成功 {ok}（+{credits} Credits）、已领 {al}、风控暂停 {paused}、无活动 {none}、失败 {fail}'
+        : '签到汇总：成功 {ok}（+{credits} Credits）、已领 {al}、无活动 {none}、失败 {fail}';
+  const summaryArgs = { ok: claimed.length, credits: totalCredits, al: already, limited: limited.length, paused: paused.length, none: none.length, fail: failed.length };
   // 摘要走 i18n 模板（key+args，面板按界面语言 T() 渲染，与日志同源同语）；
   // summary 保留简中拼接兜底旧面板/CLI 直读（不再被面板展示路径使用）
   const summary = `签到汇总：成功 ${claimed.length}（+${totalCredits} Credits）、已领 ${already}`
     + (limited.length ? `、本机限领 ${limited.length}` : '')
+    + (paused.length ? `、风控暂停 ${paused.length}` : '')
     + `、无活动 ${none.length}、失败 ${failed.length}`;
   logger.info('CHECKIN', summaryKey, summaryArgs);
   notifyCheckinResult({ results, summary, summaryArgs }).catch(() => {});
@@ -555,6 +726,11 @@ export async function startScheduler() {
   // 进程内缓存——各线 detect*/candidateClientPath 是同步的（30s 状态轮询不能 await），
   // 只吃缓存；面板保存走 PUT 即时刷新，这里管重启后的恢复。
   warmClientDirs().catch(() => {});
+  // ZCode 存量身份级去重（4.0 换登录体系后同一登录可能存成数字 uid 与 UUID 两条）——
+  // 只跑一次、幂等，失败不挡调度器启动（下一轮重启还会再试）
+  dedupeZcodeAccounts().then((n) => {
+    if (n > 0) logger.info('CHECKIN', 'ZCode 重复登录已合并 {n} 条（同一登录仅保留一条）', { n });
+  }).catch((e) => logger.warn('CHECKIN', 'ZCode 存量去重跳过:{err}', { err: e.message }));
   if (await autoCheckinEnabled()) {
     scheduleTick();
     setTimeout(() => {
@@ -567,6 +743,8 @@ export async function startScheduler() {
   syncZcodeScheduler();
   // 每日定时计划时钟：enabled 时到点自动拉起一轮领取窗口（重启后从 zcode-net.json 恢复）
   syncDailyPlanScheduler();
+  // 办公小浣熊每日定时签到时钟（1.9.0）：enabled 时到点跑一轮小浣熊签到
+  syncXhxPlanScheduler();
 }
 
 /** 面板修改全局自动签到开关 / 频率后重同步（daemon PUT /api/settings 调用）。 */
@@ -582,6 +760,7 @@ export function stopScheduler() {
   nextTickAt = null;
   clearZcodeTimers();
   clearDailyPlanTimers();
+  clearXhxPlanTimers();
   stopQuotaWatch();
 }
 

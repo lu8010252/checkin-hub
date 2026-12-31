@@ -52,7 +52,8 @@ let bootDone = false;           // boot 尾部（daemon 已监听、面板可加
 let pendingShow = false;        // boot 完成前收到的显示请求（second-instance / 托盘点击）：等 boot 完成后建窗
 let childClosingAt = 0;         // 最近一次登录子窗 close 的时间戳：主窗 close 落在其后 1.5s 内视为级联而非用户点 X
 let hideRecycleTimer = null;    // 托盘轻量化：面板隐藏后的渲染进程回收定时器（默认 10 分钟）
-let trayRendererRecycle = true; // 托盘时回收面板渲染进程（面板设置→通用，缺省开；只作用于桌面壳）
+let trayRendererRecycle = true; // 托盘时回收面板渲染进程（面板设置→常规，缺省开；只作用于桌面壳）
+let desktopNotifyEnabled = true; // 桌面系统通知开关（面板设置→常规，缺省开；端口漂移等严重告警除外）
 let openLoginWindows = 0;       // 在途的登录 / 扫码子窗数：有子窗开着时不回收面板渲染进程（回收会把扫码握手打断）
 let lastSummary = '';
 // Loomy 2.0 微信扫码登录：官网回调页靠 window.opener.postMessage 把 code/state 交回
@@ -151,8 +152,6 @@ async function boot() {
     // 复用同一套隐藏窗口静默验证实现——cfg 参数形状一致（region/prefix/sceneId）
     const xhx = await load('src/xiaohuanxiongClient.js');
     xhx.setXhxCaptchaProvider(zcodeCaptchaVerify);
-    // 网关补全走 R1 镜像 Node 请求面（zcodeGateway 内置）；页内整链委托已废弃
-    // （Chromium 自带的 sec-fetch-*/Origin 头反而成为风控指纹），zcodePlanCompletion 保留备用
     const store = await load('src/store.js');
     const constants = await load('src/constants.js');
     // 账号凭据静态加密（纵深防御）：32B 随机密钥由 safeStorage（Windows=DPAPI 绑当前用户）
@@ -183,8 +182,9 @@ async function boot() {
     // 局域网网关：设置开启后绑定 0.0.0.0（面板访问密码开启时才建议，/gateway/* 数据面有自己的密钥）
     const bootSettings = await store.loadSettings();
     trayRendererRecycle = bootSettings.trayRendererRecycle !== false;  // 缺省开=隐藏 10 分钟后回收面板进程
-    const anyLan = bootSettings.zcodeGatewayLan === true
-      || bootSettings.minimaxGatewayLan === true
+    desktopNotifyEnabled = bootSettings.desktopNotify !== false;       // 缺省开=允许桌面系统通知
+    // ZCode 体验包接口（/gateway/zcode）已于 1.9.0-test.19 下架，不再参与局域网绑定判定
+    const anyLan = bootSettings.minimaxGatewayLan === true
       || bootSettings.traeGatewayLan === true;
     const bindHost = anyLan ? '0.0.0.0' : '127.0.0.1';
     const r = await daemon.startDaemon(PORT, bindHost);
@@ -235,6 +235,10 @@ async function boot() {
           trayRendererRecycle = s;
           if (!s) cancelHideRecycle();
           else if (mainHiddenToTray && win && !win.isDestroyed() && !win.isVisible()) scheduleHideRecycle();
+          try {
+            const latest = await store.loadSettings();
+            desktopNotifyEnabled = latest.desktopNotify !== false;
+          } catch {}
         }, 400);
       });
     } catch { /* watcher 失败不影响功能,托盘在下一次状态变化时仍会重建 */ }
@@ -279,15 +283,17 @@ function setupAutoUpdate() {
       updateState.available = info.version; refreshTrayMenu();
       pushUpdateUi({ phase: 'available', version: info.version, via: 'updater', silentDownload: updateSilentDownload });
       if (!updateSilentDownload) {
-        try {
-          const n = new Notification({
-            title: Tt('CreditDaddy 有新版本'),
-            body: Tt('v{v} 已发布，可随时到托盘菜单「检查更新…」下载安装。', { v: info.version }),
-            silent: true,
-          });
-          n.on('click', () => openUpdateUi());
-          n.show();
-        } catch {}
+        if (desktopNotifyEnabled) {
+          try {
+            const n = new Notification({
+              title: Tt('CreditDaddy 有新版本'),
+              body: Tt('v{v} 已发布，可随时到托盘菜单「检查更新…」下载安装。', { v: info.version }),
+              silent: true,
+            });
+            n.on('click', () => openUpdateUi());
+            n.show();
+          } catch {}
+        }
       }
     });
     autoUpdater.on('update-not-available', () => { updateState.available = null; refreshTrayMenu(); });
@@ -295,16 +301,18 @@ function setupAutoUpdate() {
       updateState.downloaded = info.version;
       refreshTrayMenu();
       pushUpdateUi({ phase: 'downloaded', version: info.version, via: 'updater' });
-      try {
-        const n = new Notification({
-          title: Tt('CreditDaddy 新版本已就绪'),
-          body: Tt('v{v} 已在后台下载完成，退出 CreditDaddy 时自动安装（也可在托盘菜单里立即重启更新）。', { v: info.version }),
-          silent: true,
-        });
-        // 点通知直接开独立更新窗（不依赖主窗口——主窗卡死时这条通道仍可用）
-        n.on('click', () => openUpdateUi());
-        n.show();
-      } catch {}
+      if (desktopNotifyEnabled) {
+        try {
+          const n = new Notification({
+            title: Tt('CreditDaddy 新版本已就绪'),
+            body: Tt('v{v} 已在后台下载完成，退出 CreditDaddy 时自动安装（也可在托盘菜单里立即重启更新）。', { v: info.version }),
+            silent: true,
+          });
+          // 点通知直接开独立更新窗（不依赖主窗口——主窗卡死时这条通道仍可用）
+          n.on('click', () => openUpdateUi());
+          n.show();
+        } catch {}
+      }
     });
     autoUpdater.on('error', () => {});   // 更新失败不影响主流程，托盘手动检查时会给出具体报错
   }
@@ -391,13 +399,18 @@ async function fetchLatestReleaseFromGitHub() {
   };
 }
 
-/** 下载安装包到临时目录；release 里有 SHA256SUMS-desktop.txt 就校验哈希，对不上直接放弃 */
+/** 下载安装包到临时目录；必须先从 release 取到 SHA256SUMS-desktop.txt 并校验通过才落盘。
+ *  安装包未签名，这份校验和是兜底通道唯一的完整性保障——取不到、对不上都放弃安装
+ *  （此前取不到就跳过校验直接装：这条路径上的完整性检查等于没有）。 */
 async function downloadSetupInstaller(rel, onProgress, signal) {
-  let expectedSha = null;
   const sumsRes = await net.fetch(rel.asset.url.replace(/[^/]+$/, 'SHA256SUMS-desktop.txt'), { signal }).catch(() => null);
+  let expectedSha = '';
   if (sumsRes && sumsRes.ok) {
     const line = (await sumsRes.text()).split('\n').find((l) => l.trim().endsWith(rel.asset.name));
     if (line) expectedSha = line.trim().split(/\s+/)[0].toLowerCase();
+  }
+  if (!/^[0-9a-f]{64}$/.test(expectedSha)) {
+    throw new Error(Tt('取不到安装包 {name} 的 SHA256 校验和，已放弃安装；请从 Releases 手动下载', { name: rel.asset.name }));
   }
   const res = await net.fetch(rel.asset.url, { signal });
   if (!res.ok) throw new Error(`下载安装包失败（HTTP ${res.status}）`);
@@ -410,7 +423,7 @@ async function downloadSetupInstaller(rel, onProgress, signal) {
     // 空闲 deadline：大安装包整体可能下载很久（不能一刀切超时），但连续 60s 一个字节
     // 都没有就是连接黑洞了——墙钟放行、静默掐断，弹窗回到 error 态而不是永远「下载中」。
     // 注意 reader.cancel 会把挂起的 read 按 {done:true} 收尾，必须用 stalled 标志区分
-    // 「真下完」和「掐断」，否则截断的安装包会被当完整文件（哈希缺失时更是直接安装）
+    // 「真下完」和「掐断」，否则截断的安装包会被当完整文件
     const IDLE_MS = 60_000;
     let stalled = null;
     let idle = setTimeout(() => {
@@ -439,7 +452,7 @@ async function downloadSetupInstaller(rel, onProgress, signal) {
     buf = Buffer.from(await res.arrayBuffer());
     if (onProgress) onProgress(buf.length, buf.length);
   }
-  if (expectedSha && crypto.createHash('sha256').update(buf).digest('hex') !== expectedSha) {
+  if (crypto.createHash('sha256').update(buf).digest('hex') !== expectedSha) {
     throw new Error(Tt('安装包 SHA256 校验失败，已放弃安装'));
   }
   const file = path.join(app.getPath('temp'), rel.asset.name);
@@ -460,29 +473,33 @@ async function checkFallbackSilently() {
       if (buildInfoLib && buildInfo && rel.buildInfo && buildInfoLib.isNewerRebuild(buildInfo, rel.buildInfo)) {
         updateState.fallback = { ...rel, rebuild: true };
         refreshTrayMenu();
-        try {
-          const n = new Notification({
-            title: Tt('CreditDaddy 新版本已就绪'),
-            body: Tt('检测到同版本新构建 v{v}（{commit}），可能包含修复，建议更新。', { v: rel.version, commit: rel.buildInfo.commit }),
-            silent: true,
-          });
-          n.on('click', () => openUpdateUi());
-          n.show();
-        } catch {}
+        if (desktopNotifyEnabled) {
+          try {
+            const n = new Notification({
+              title: Tt('CreditDaddy 新版本已就绪'),
+              body: Tt('检测到同版本新构建 v{v}（{commit}），可能包含修复，建议更新。', { v: rel.version, commit: rel.buildInfo.commit }),
+              silent: true,
+            });
+            n.on('click', () => openUpdateUi());
+            n.show();
+          } catch {}
+        }
       }
       return;
     }
     updateState.fallback = rel;
     refreshTrayMenu();
-    try {
-      const n = new Notification({
-        title: Tt('CreditDaddy 有新版本'),
-        body: Tt('v{v} 已发布，点这里或从托盘菜单「检查更新…」下载安装。', { v: rel.version }),
-        silent: true,
-      });
-      n.on('click', () => openUpdateUi());
-      n.show();
-    } catch {}
+    if (desktopNotifyEnabled) {
+      try {
+        const n = new Notification({
+          title: Tt('CreditDaddy 有新版本'),
+          body: Tt('v{v} 已发布，点这里或从托盘菜单「检查更新…」下载安装。', { v: rel.version }),
+          silent: true,
+        });
+        n.on('click', () => openUpdateUi());
+        n.show();
+      } catch {}
+    }
   } catch {}
 }
 
@@ -498,6 +515,30 @@ function trayUpdateLabel() {
   return Tt('检查更新…');
 }
 
+// ── 外观主题广播（面板 ↔ 壳内小窗共享同一套 CD 视觉语言）──────────────────
+// 主题（亮/暗/狂野派/gruvbox/nord/dracula/玻璃浅/玻璃深）存在面板 localStorage（qd_theme），
+// 壳里的小窗（验证码窗等）拿不到：面板每次切主题 / 进面板时把「最终生效的 theme」推给壳，
+// 壳记在内存里，小窗开窗时按它渲染。拿不到时按系统深浅回退（light / dark）——绝不写死白底。
+const THEME_IDS = ['light', 'dark', 'brutal', 'gruvbox', 'nord', 'dracula', 'glass-light', 'glass-dark'];
+let lastTheme = '';   // 空 = 面板还没推过；渲染时按系统深浅回退，绝不写死白底
+function normalizeTheme(v) {
+  if (v === 'auto') return nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+  return THEME_IDS.includes(v) ? v : '';
+}
+function themeBgOf(theme) {
+  const t = theme || (nativeTheme.shouldUseDarkColors ? 'dark' : 'light');
+  return ({ dark: '#0a0a0c', brutal: '#fff6e5', gruvbox: '#282828', nord: '#2e3440',
+    dracula: '#282a36', 'glass-light': '#eef2f8', 'glass-dark': '#141822' })[t] || '#ece9e3';
+}
+function currentShellTheme() {
+  return lastTheme || (nativeTheme.shouldUseDarkColors ? 'dark' : 'light');
+}
+ipcMain.on('ui:theme', (e, theme) => {
+  if (!win || win.isDestroyed() || e.sender !== win.webContents) return;   // 只认主窗口
+  lastTheme = normalizeTheme(String(theme || ''));
+});
+ipcMain.handle('ui:theme-get', () => currentShellTheme());
+
 // ── 检查更新：**独立无边框小窗**（update-window.html + preload-update.js） ──
 // 关键设计：更新流程完全不依赖主窗口。主窗口卡死 / 未加载 / 被销毁时，
 // 托盘菜单与系统通知仍能打开这个小窗完成检查、下载、安装——这正是 1.6.6
@@ -506,6 +547,9 @@ function trayUpdateLabel() {
 // 文案全部由主进程 Tt() 渲染后 IPC 推送——单源，页面只做展示。
 const UPDATE_HTML = path.join(__dirname, 'update-window.html');
 const UPDATE_PRELOAD = path.join(__dirname, 'preload-update.js');
+const CAPTCHA_HTML = path.join(__dirname, 'captcha-window.html');
+const CAPTCHA_PRELOAD = path.join(__dirname, 'preload-captcha.js');
+const CAPTCHA_WIDTH = 460;
 let updateWin = null;
 let updateDlCtrl = null;   // 下载中的 AbortController（关窗 → abort，不留半截文件）
 let updaterProgressHooked = false;   // download-progress 监听只挂一次（重复挂会叠加推送）
@@ -775,134 +819,97 @@ function openUpdateUiAndCheck() {
 
 
 /**
- * ZCode 领取用的验证码：隐藏窗口里跑阿里云验证码 SDK。
+ * 验证码窗口的会话分区：同一验证码场景（prefix+sceneId）固定复用一份持久分区。
+ * 阿里云前端 SDK 会在自己域下留匿名 cookie，那批 cookie 就是它的设备画像来源——
+ * 每轮换一次性分区等于每轮都当「全新设备」，静默验证必被降级成人工滑块。
+ * 分区名只含站点侧公开常量（sceneId/prefix 都写在前端 bundle 里），不含账号信息。
+ */
+function captchaPartition(cfg, tag = '') {
+  const key = String((cfg && (cfg.prefix || '')) + '-' + ((cfg && cfg.sceneId) || 'default'))
+    .replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40);
+  return 'persist:cd-captcha' + (tag ? '-' + tag : '') + '-' + (key || 'default');
+}
+
+/**
+ * 验证码窗（ZCode 活动领取 / 办公小浣熊每日签到 共用）：隐藏窗口里跑阿里云验证码 SDK。
  * 静默验证（startTracelessVerification）直接通过则全程无感；8 秒未完成或触发风控时把窗口
  * 显示出来让人工完成（最长 2 分钟）。返回 { captchaParam, region }。
+ *
+ * 窗口本身走 CreditDaddy 统一视觉语言（同 panel.html / update-window.html 的 token）：
+ * 22px 面板圆角 + 浮起投影 + 药丸按钮 + 黑底主按钮、品牌橙 logo 底；主题跟随面板
+ * （ui:theme 广播，拿不到按系统深浅回退），绝不给白底原生页。
+ * ⚠️ 阿里云 SDK 的验证码挂件仍渲染在它自己的容器里（改不了它的样式）——那部分保持原样，
+ *    我们只统一「壳」：标题栏、进度提示、外链脚注、关闭按钮。
  */
 function zcodeCaptchaVerify(cfg) {
   return new Promise((resolve, reject) => {
     let capWin = null;
     let settled = false;
+    let interactive = false;          // 已从静默切到人工（窗口已 show / 尺寸已调整）
     const cleanup = () => { settled = true; if (capWin && !capWin.isDestroyed()) capWin.destroy(); };
     const fail = (msg) => { clearTimeout(timer); if (!settled) { cleanup(); reject(new Error(msg)); } };
     const pass = (param) => { clearTimeout(timer); if (!settled) { cleanup(); resolve({ captchaParam: param, region: cfg.region || '' }); } };
     const timer = setTimeout(() => fail(Tt('等待验证码超时')), 120000);
 
-    // JSON 内嵌 <script> 时把 < 转义成 \u003c，防止配置值（服务端下发）里出现 </script> 闭合标签注入
-    const jsonSafe = (o) => JSON.stringify(o).replace(/</g, '\\u003c');
-    const html = `<!doctype html><meta charset="utf-8"><title>${Tt('验证码')}</title><body style="margin:0;background:#fff">
-<script>window.AliyunCaptchaConfig=${jsonSafe({ region: cfg.region || '', prefix: cfg.prefix || '' })};</script>
-<script src="https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js"><\/script>
-<div id="c"></div><button id="b" hidden>${Tt('打开验证码')}</button>
-<script>
-window.initAliyunCaptcha({
-  SceneId:${jsonSafe(cfg.sceneId)},mode:'popup',language:'zh-CN',showErrorTip:false,
-  element:'#c',button:'#b',
-  getInstance:(i)=>{
-    if(i&&typeof i.startTracelessVerification==='function'){i.startTracelessVerification();setTimeout(()=>console.log('ZCAP:INTERACTIVE'),8000);}
-    else console.log('ZCAP:INTERACTIVE');
-  },
-  success:(p)=>console.log('ZCAP:OK:'+(typeof p==='string'?p:(p&&p.captchaVerifyParam)||'')),
-  fail:(p)=>{const tp=(p&&(typeof p.captchaVerifyParam==='string'?p.captchaVerifyParam:(typeof p.CaptchaVerifyParam==='string'?p.CaptchaVerifyParam:'')))||'';if(tp&&((p.success===true&&p.verifyResult===true)||(p.verifyCode==='T006')))console.log('ZCAP:OK:'+tp);else console.log('ZCAP:INTERACTIVE');},
-  onError:()=>console.log('ZCAP:ERR'),
-});
-<\/script></body>`;
-
+    // 窗口标题：调用方给 cfg.title（i18n 中文 key），缺省用 ZCode 的
+    const winTitle = Tt(cfg.title || '完成验证码（ZCode 活动领取）');
+    // 主题：面板推来的 lastTheme；没推过 → 系统深浅（绝不写死白底）
+    const shellTheme = currentShellTheme();
+    const pageParams = {
+      sceneId: cfg.sceneId || '',
+      prefix: cfg.prefix || '',
+      region: cfg.region || '',
+      title: winTitle,
+      theme: shellTheme,
+    };
+    const themeBg = themeBgOf(lastTheme);
     capWin = new BrowserWindow({
-      show: false, width: 420, height: 560, title: cfg.title ? Tt(cfg.title) : Tt('完成验证码（ZCode 活动领取）'),
-      icon: iconPath(), autoHideMenuBar: true,
-      webPreferences: { session: session.fromPartition('zcap-' + crypto.randomUUID()), contextIsolation: true, sandbox: true },
+      show: false, width: CAPTCHA_WIDTH, height: 250, title: winTitle,
+      icon: iconPath(),
+      autoHideMenuBar: true,
+      resizable: false, minimizable: true, maximizable: false, fullscreenable: false,
+      backgroundColor: themeBg,   // 与面板同款底色，加载瞬间不闪白
+      // 会话分区按「验证码场景」固定且持久（persist:）——原先每次 crypto.randomUUID() 开全新
+      // 一次性分区，阿里云侧的匿名 cookie（SDK 请求自己域下的那批）永远攒不起来，设备画像每轮
+      // 都是「全新设备」→ 静默验证必失败、每次都弹人工滑块（官网同账号常能无感通过，
+      // 2026-12-25 用户反馈「网页和客户端都不会安全验证」而 CD 每次都弹）。
+      // 分区键取 prefix+sceneId：不同产品线互不串味，同产品线跨轮次延续。
+      webPreferences: {
+        session: session.fromPartition(captchaPartition(cfg), { cache: false }),
+        preload: CAPTCHA_PRELOAD,
+        contextIsolation: true, nodeIntegration: false, sandbox: true,
+      },
     });
     capWin.webContents.on('console-message', (e, level, message) => {
       const msg = typeof message === 'string' ? message : (e && e.message) || '';
       if (msg.startsWith('ZCAP:OK:')) pass(msg.slice(8));
-      else if (msg === 'ZCAP:INTERACTIVE') { if (capWin && !capWin.isDestroyed() && !capWin.isVisible()) capWin.show(); }
+      else if (msg === 'ZCAP:INTERACTIVE') {
+        if (interactive || !capWin || capWin.isDestroyed()) return;
+        interactive = true;
+        // 窗口从现在起是「人工验证中」：页面把壳态切到 waiting（不再显示「正在自动验证…」），
+        // 并按内容高回报 fit 让窗口贴合；再 show + focus 顶到最前
+        try { capWin.webContents.send('cap:state', { phase: 'waiting' }); } catch {}
+        try { capWin.show(); capWin.focus(); } catch {}
+      }
       else if (msg.startsWith('ZCAP:ERR')) fail(Tt('验证码组件加载失败'));
     });
     capWin.on('closed', () => fail(Tt('验证码未完成')));
-    capWin.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
-  });
-}
-
-/**
- * ZCode 免费额度网关的整链补全提供者：隐藏窗口先加载 zcode.z.ai 本站（真 Chromium
- * TLS/cookie/来源），页内跑阿里云验证码 SDK 拿 token，再在【同一页面上下文】里发起
- * plan 端点补全 fetch —— 同源、同会话、同网络栈，规避 Node fetch 的 TLS 指纹风控。
- * 返回 { status, contentType, body }；window 结束后 devtools 无残留。
- */
-function zcodePlanCompletion({ captchaCfg, jwt, rawBody, headers = {} }) {
-  return new Promise((resolve, reject) => {
-    let capWin = null;
-    let settled = false;
-    const timer = setTimeout(() => { if (!settled) { settled = true; if (capWin && !capWin.isDestroyed()) capWin.destroy(); reject(new Error(Tt('网关补全超时（120s）'))); } }, 120000);
-    const done = (fn, arg) => { if (!settled) { settled = true; clearTimeout(timer); if (capWin && !capWin.isDestroyed()) capWin.destroy(); fn(arg); } };
-
-    const jsonSafe = (o) => JSON.stringify(o).replace(/</g, '\\u003c');
-    capWin = new BrowserWindow({
-      show: false, width: 460, height: 600, title: Tt('ZCode 额度网关（后台验证）'),
-      icon: iconPath(), autoHideMenuBar: true,
-      webPreferences: { session: session.fromPartition('zcap-' + crypto.randomUUID()), contextIsolation: true, sandbox: true },
-    });
-    capWin.webContents.on('console-message', (e, level, message) => {
-      const msg = typeof message === 'string' ? message : (e && e.message) || '';
-      if (msg.startsWith('ZGW:RESP:')) {
-        try { done(resolve, JSON.parse(msg.slice(9))); } catch { done(reject, new Error(Tt('网关响应解析失败'))); }
-      } else if (msg.startsWith('ZGW:ERR:')) {
-        done(reject, new Error(msg.slice(8)));
-      } else if (msg === 'ZCAP:INTERACTIVE') {
-        if (capWin && !capWin.isDestroyed() && !capWin.isVisible()) capWin.show();
+    // 窗口 ⇄ 页面双向（页面脚本最先调 fit，所以监听必须先挂再 loadFile，否则首个 fit 丢）：
+    //   cap:close —— 页面自绘标题栏的 ✕ / ESC → 关窗（不用 window.close()，sandbox 下不一定可用）
+    //   cap:fit   —— 页面回报内容高 → 窗口贴合（宽 460 固定，高 180~640）
+    capWin.webContents.on('ipc-message', (e, channel, payload) => {
+      if (!capWin || capWin.isDestroyed()) return;
+      if (channel === 'cap:close') { try { capWin.close(); } catch {} }
+      else if (channel === 'cap:fit') {
+        const h = Math.max(180, Math.min(640, Math.ceil(Number(payload) || 0)));
+        try { capWin.setContentSize(CAPTCHA_WIDTH, h); } catch {}
       }
     });
-    capWin.on('closed', () => done(reject, new Error(Tt('网关窗口提前关闭'))));
-
-    // 先落本站拿真实来源与 cookie，再在页内跑验证码 + 同源补全
-    if (headers['User-Agent']) capWin.webContents.setUserAgent(headers['User-Agent']);
-    capWin.webContents.loadURL('https://zcode.z.ai/').then(() => {
-      const pageJs = `(async () => {
-        try {
-          await new Promise((res, rej) => {
-            const s = document.createElement('script');
-            s.src = 'https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js';
-            s.onload = res; s.onerror = () => rej(new Error('captcha script load failed'));
-            document.head.appendChild(s);
-          });
-          const cfg = ${jsonSafe(captchaCfg)};
-          const holder = document.createElement('div'); holder.id = 'cap'; document.body.appendChild(holder);
-          const btn = document.createElement('button'); btn.id = 'btn'; btn.hidden = true; document.body.appendChild(btn);
-          const param = await new Promise((res2, rej2) => {
-            let inst = null;
-            window.initAliyunCaptcha({
-              SceneId: cfg.sceneId, prefix: cfg.prefix, mode: 'popup', language: 'zh-CN', showErrorTip: false,
-              element: '#cap', button: '#btn', region: cfg.region,
-              getInstance: (i) => { inst = i; if (i && typeof i.startTracelessVerification === 'function') i.startTracelessVerification(); },
-              success: (p) => res2(typeof p === 'string' ? p : (p && p.captchaVerifyParam) || ''),
-              captchaVerifyCallback: (p) => { res2(p); return { captchaResult: true }; },
-              fail: () => rej2(new Error('captcha fail')),
-              onError: () => rej2(new Error('captcha error')),
-            });
-            setTimeout(() => { try { if (inst && typeof inst.startTracelessVerification === 'function') inst.startTracelessVerification(); } catch {} }, 500);
-          });
-          const extra = ${jsonSafe(headers)};
-          delete extra['User-Agent'];
-          const resp = await fetch('https://zcode.z.ai/api/v1/zcode-plan/anthropic/v1/messages', {
-            method: 'POST',
-            headers: {
-              ...extra,
-              'Content-Type': 'application/json',
-              'X-Aliyun-Captcha-Verify-Param': param,
-              'X-Aliyun-Captcha-Verify-Region': cfg.region || '',
-              'Authorization': 'Bearer ' + ${jsonSafe(jwt)},
-            },
-            body: ${jsonSafe(rawBody)},
-          });
-          const text = await resp.text();
-          console.log('ZGW:RESP:' + JSON.stringify({ status: resp.status, contentType: resp.headers.get('content-type') || 'application/json', body: text }));
-        } catch (e) {
-          console.log('ZGW:ERR:' + (e && e.message || String(e)));
-        }
-      })()`;
-      capWin.webContents.executeJavaScript(pageJs).catch((err) => done(reject, new Error(Tt('页内脚本执行失败：') + err.message)));
-    }).catch((err) => done(reject, new Error(Tt('zcode.z.ai 打开失败：') + err.message)));
+    // 页面重载时从 query 重读配置；主题/阶段在 did-finish-load 再推一次，重载不丢
+    capWin.webContents.on('did-finish-load', () => {
+      try { capWin.webContents.send('cap:state', { phase: interactive ? 'waiting' : 'silent', theme: currentShellTheme() }); } catch {}
+    });
+    capWin.loadFile(CAPTCHA_HTML, { query: pageParams }).catch(() => fail(Tt('验证码组件加载失败')));
   });
 }
 
@@ -929,7 +936,7 @@ async function openIncognitoWindow(url, { persistKey, browse = false } = {}) {
   const isPersist = Boolean(persistKey);
   // 会话槽号（持久分区才有意义）：cookie-site-<id>-sN → N；基础分区 = 槽 1。
   // 收割上报要带它（daemon 落 meta.cookieSlot），面板行上才能按槽显示「会话 N」。
-  const cookieSlot = (() => { const m = /-s([2-6])$/.exec(persistKey || ''); return m ? Number(m[1]) : 1; })();
+  const cookieSlot = (() => { const m = /-s([2-9])$/.exec(persistKey || ''); return m ? Number(m[1]) : 1; })();
   // 按 IP 识别地区的站点（qoder.com 国际版 + cookie-site 捕获窗，如 Token Harbor 对大陆/港澳封锁）：
   // 配置了出口代理时登录窗显式走它；未配置则保持默认（Electron 窗口本来就跟随系统代理，不覆盖）。
   // 登录窗与 daemon 探测同走「网络出口（全局）」——两边出口 IP 一致，避免窗内登录成功、
@@ -1353,20 +1360,24 @@ async function harvestCookieSiteSession(ses, site, slot = 1) {
   // 站点要求特定鉴权 cookie（site.authCookieName：SSO 回调后由 API 异步 set-cookie，
   // 关窗早一拍它还没落地——收割就是空的，daemon 打过去必 401「会话失效」）：
   // 轮询等它最多 8s（每 400ms 一查），等不到就按现状收割（daemon 侧会归为 401 + 日志点名）。
-  const authCookieName = String(site.authCookieName || '');
-  if (authCookieName && !all.some((c) => c.name === authCookieName)) {
+  // authCookieName 支持数组（小浣熊 2026-12-25 把 raccoon_token 改名为 xhx_token）：任一命中即算拿到。
+  const authNames = Array.isArray(site.authCookieName)
+    ? site.authCookieName.map(String).filter(Boolean)
+    : [String(site.authCookieName || '')].filter(Boolean);
+  const hasAuth = (list) => authNames.length === 0 || list.some((c) => authNames.includes(c.name));
+  if (authNames.length && !hasAuth(all)) {
     const deadline = Date.now() + 8000;
     let polled = all;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 400));
       polled = await ses.cookies.get({}).catch(() => []);
-      if (polled.some((c) => c.name === authCookieName)) break;
+      if (hasAuth(polled)) break;
     }
-    if (polled.some((c) => c.name === authCookieName)) {
+    if (hasAuth(polled)) {
       all.length = 0;
       all.push(...polled);
     } else {
-      notify(site.name, Tt('登录凭据（{name}）尚未由站点写回——捕获可能不完整，如卡片显示会话失效请稍后在站点内重新触发一次登录', { name: authCookieName }));
+      notify(site.name, Tt('登录凭据（{name}）尚未由站点写回——捕获可能不完整，如卡片显示会话失效请稍后在站点内重新触发一次登录', { name: authNames.join(' / ') }));
     }
   }
   const cookie = cookieSitesLib.serializeCookies(all);
@@ -1396,7 +1407,7 @@ async function harvestCookieSiteSession(ses, site, slot = 1) {
     body: JSON.stringify({
       cookie,
       storage,
-      slot: Number(slot) >= 1 && Number(slot) <= 6 ? Math.trunc(Number(slot)) : 1,
+      slot: Number(slot) >= 1 && Number(slot) <= 9 ? Math.trunc(Number(slot)) : 1,
       // 名字 only（值不进日志）——刷新兑换失败时一眼看出会话 cookie 在不在
       diag: { cookieCount: (all || []).length, storageCount, cookieNames: (all || []).map((c) => c.name) },
       probeHtml,
@@ -2044,7 +2055,17 @@ function registerAuthWindowIpc() {
   });
   // 唤起小窗显示更新日志摘要（任何入口统一走 openChangelogBrief；IPC 只注册一次）
   ipcMain.handle('open-changelog-brief', () => openChangelogBrief());
-  ipcMain.handle('open-auth-window', async (_e, url, opts) => {
+  ipcMain.handle('open-data-dir', async () => {
+  if (!daemonInfo.dataDir) return { ok: false, error: Tt('数据目录尚未就绪') };
+  const err = await shell.openPath(daemonInfo.dataDir);
+  return err ? { ok: false, error: err } : { ok: true };
+});
+ipcMain.handle('get-auto-launch', () => ({ ok: true, enabled: autoLaunchEnabled() }));
+ipcMain.handle('set-auto-launch', (_e, enabled) => {
+  setAutoLaunch(Boolean(enabled));
+  return { ok: true, enabled: autoLaunchEnabled() };
+});
+ipcMain.handle('open-auth-window', async (_e, url, opts) => {
     if (typeof url !== 'string' || !url.toLowerCase().startsWith('https://')) {
       return { ok: false, error: Tt('只允许打开 https 链接') };
     }
@@ -2053,7 +2074,7 @@ function registerAuthWindowIpc() {
     // 站点 id 含连字符（xiaomi-mimo 等）——[a-z0-9] 不认会静默回落 null = 所有槽开同一个
     // 无痕分区、收割 slot 全缺省成 1（2026-11-19 用户实测 MiMo 会话 2 登录全进会话 1 的根因）。
     // 槽号语义由构造侧（面板只从 COOKIE_SITES.id 拼 key）保证；这里只拦越权字符。
-    const persistKey = opts && typeof opts.persistKey === 'string' && /^cookie-site-[a-z0-9-]+-s[2-6]$|^cookie-site-[a-z0-9-]+$/.test(opts.persistKey)
+    const persistKey = opts && typeof opts.persistKey === 'string' && /^cookie-site-[a-z0-9-]+-s[2-9]$|^cookie-site-[a-z0-9-]+$/.test(opts.persistKey)
       ? opts.persistKey : null;
     // browse=true：「仅查看页面」（邀请/活动页）。与登录窗的三点区别——标题不写「登录」、
     // 非 https 深链交系统协议处理器而不是伪装授权完成、不挂任何收割器/凭据捕获。
@@ -2066,7 +2087,7 @@ function registerAuthWindowIpc() {
   // 主进程代为执行）。返回是否确实存在过该分区。
   ipcMain.handle('clear-cookie-site-session', async (_e, persistKey) => {
     // 槽 N≥2 的分区（cookie-site-<id>-sN）一并接受——「会话池」可清单个槽（id 可含连字符，同上）
-    if (typeof persistKey !== 'string' || !/^cookie-site-[a-z0-9-]+-s[2-6]$|^cookie-site-[a-z0-9-]+$/.test(persistKey)) {
+    if (typeof persistKey !== 'string' || !/^cookie-site-[a-z0-9-]+-s[2-9]$|^cookie-site-[a-z0-9-]+$/.test(persistKey)) {
       return { ok: false, error: Tt('无效的会话标识') };
     }
     // 同名窗还开着时先关掉（否则清完它一份内存缓存又写回去）
@@ -2174,7 +2195,7 @@ function registerAuthWindowIpc() {
           if (!err) return { ok: true };
         }
       }
-      return { ok: false, error: variant === 'cn' ? Tt('未找到 Trae 国内版客户端') : variant === 'intl' ? Tt('未找到 Trae 国际版客户端') : Tt('未找到 Trae 客户端可执行文件') };
+      return { ok: false, error: Tt('未检测到该版本客户端') };
     } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
   });
   // Qoder 页切换后「打开客户端」：切号会先关掉运行中的 Qoder，写完登录再拉起来，
@@ -2201,7 +2222,7 @@ function registerAuthWindowIpc() {
           return { ok: false, error: err };
         }
       }
-      return { ok: false, error: provider === 'qoder-cn' ? Tt('未找到 Qoder 国内版客户端') : Tt('未找到 Qoder 国际版客户端') };
+      return { ok: false, error: Tt('未检测到该版本客户端') };
     } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
   });
   // 千问办公页切换后「打开客户端」：真实 exe 在 <install>\<版本>\ 子目录下（Qoder 的
@@ -2248,7 +2269,7 @@ function registerAuthWindowIpc() {
           return { ok: false, error: err };
         }
       }
-      return { ok: false, error: provider === 'qwenwork' ? Tt('未找到 QwenWork 国际版客户端') : Tt('未找到 QwenWork 国内版客户端') };
+      return { ok: false, error: Tt('未检测到该版本客户端') };
     } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
   });
   // MiniMax Code 页「打开客户端」
@@ -2339,6 +2360,36 @@ function registerAuthWindowIpc() {
       const { candidateClientPath } = await load('src/autoclawLocal.js');
       const exe = candidateClientPath();
       if (!exe) return { ok: false, error: Tt('未找到 AutoClaw 客户端可执行文件') };
+      const err = await shell.openPath(exe);
+      return err ? { ok: false, error: err } : { ok: true };
+    } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+  });
+  // LobsterAI（有道龙虾）客户端拉起：和守护进程共用安装探测（自定义目录优先 + 默认路径回退）
+  ipcMain.handle('open-lobsterai-client', async () => {
+    try {
+      const { candidateClientPath } = await load('src/lobsteraiLocal.js');
+      const exe = candidateClientPath();
+      if (!exe) return { ok: false, error: Tt('未找到 LobsterAI 客户端可执行文件') };
+      const err = await shell.openPath(exe);
+      return err ? { ok: false, error: err } : { ok: true };
+    } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+  });
+  // Antigravity（反重力）客户端拉起：和守护进程共用安装探测（自定义目录优先 + 默认路径回退）
+  ipcMain.handle('open-antigravity-client', async () => {
+    try {
+      const { candidateClientPath } = await load('src/antigravityLocal.js');
+      const exe = candidateClientPath();
+      if (!exe) return { ok: false, error: Tt('未找到 Antigravity 客户端可执行文件') };
+      const err = await shell.openPath(exe);
+      return err ? { ok: false, error: err } : { ok: true };
+    } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+  });
+  // 办公小浣熊（商汤小浣熊）客户端拉起：和守护进程共用安装探测（自定义目录优先 + 默认路径回退）
+  ipcMain.handle('open-xiaohuanxiong-client', async () => {
+    try {
+      const { candidateClientPath } = await load('src/xiaohuanxiongLocal.js');
+      const exe = candidateClientPath();
+      if (!exe) return { ok: false, error: Tt('未找到办公小浣熊客户端可执行文件') };
       const err = await shell.openPath(exe);
       return err ? { ok: false, error: err } : { ok: true };
     } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
@@ -2493,6 +2544,7 @@ function openChangelogBrief() {
 }
 
 function notify(title, body) {
+  if (!desktopNotifyEnabled) return;
   if (process.platform === 'win32' && tray && typeof tray.displayBalloon === 'function') {
     tray.displayBalloon({ title, content: body, iconType: 'info' });
   } else if (Notification.isSupported()) {

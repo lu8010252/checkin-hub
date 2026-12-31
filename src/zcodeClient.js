@@ -34,11 +34,16 @@ const BILLING_BALANCE_URL = 'https://zcode.z.ai/api/v1/zcode-plan/billing/balanc
 const BILLING_PREVIEW_URL = 'https://zcode.z.ai/api/v1/zcode-plan/billing/preview';
 const BILLING_CLAIM_URL = 'https://zcode.z.ai/api/v1/zcode-plan/billing/claim';
 const CLIENT_CONFIGS_URL = 'https://zcode.z.ai/api/v1/client/configs';
-// 与 zcode-switch 一致：billing 类接口对客户端版本有校验（版本过低直接 3001 parameter error），
-// 所以优先上报本机已安装 ZCode 的版本（注册表读取），没有客户端时退回兜底值。
-const APP_VERSION_FALLBACK = '3.14.3';
+// 与 zcode-switch 一致：billing 类接口对客户端版本有校验（版本过低直接 3001 parameter error）。
+// 优先上报本机已安装 ZCode 的版本（注册表读取）；无客户端时退回兜底值。
+// 依据 T-457 / issue #89（dsh-free-model 2026-12 实测营销门槛 ZCODE_MARKETING_MIN_APP_VERSION = 3.18.2）。
+// 仅用于 billing/preview、billing/balance、zaiHeaders/bigmodelHeaders 等活动与额度链，
+// 切勿复用于推理补全链（zcodeGateway.js 有独立指纹口径，且本地代理已下架）。
+// 后续若服务端继续抬高门槛，直接更新此常量。
+const APP_VERSION_FALLBACK = '3.18.2';
 let appVersionCache = null;
 let appVersionPromise = null;
+let detectAppVersionOverride = null;
 
 /** 读注册表拿本机已安装 ZCode 的版本（单 hive，失败返回空串） */
 function queryUninstallHive(hive) {
@@ -67,7 +72,8 @@ async function detectAppVersion() {
 export function zcodeAppVersion() {
   if (appVersionCache) return Promise.resolve(appVersionCache);
   if (!appVersionPromise) {
-    appVersionPromise = detectAppVersion()
+    const detector = detectAppVersionOverride || detectAppVersion;
+    appVersionPromise = detector()
       .catch(() => null)
       .then((v) => { appVersionCache = v || APP_VERSION_FALLBACK; return appVersionCache; });
   }
@@ -77,7 +83,6 @@ export function zcodeAppVersion() {
 /** 启动时预热版本探测（调度器调用），首个真实请求前缓存即可就绪 */
 export function warmZcodeAppVersion() {
   zcodeAppVersion().catch(() => {});
-  zcodePlanVersion().catch(() => {});
   // OS Key（enc:v2:os 凭据解密主密钥）同款预热：resolveOsKey 同步路径已绝不 spawn
   // （2026-11-30 卡死事故），密钥靠这里 + 各异步入口的 prefetchOsKey 落缓存
   prefetchOsKey().catch(() => {});
@@ -90,64 +95,8 @@ async function ensureOsKeyReady() {
 }
 /** 测试用：重置版本探测缓存 */
 export function _resetAppVersionCache(v) { appVersionCache = v || null; appVersionPromise = null; }
-
-// ── plan 补全端点的版本指纹（与 billing 链的三段版本是两套口径，别混用）──
-// 实测（2026-11-28，zcode.z.ai/api/v1/zcode-plan/anthropic/v1/messages）：
-//   X-ZCode-App-Version 与 User-Agent 里的版本任一处报三段 → 3.14.3 = HTTP 200 空信封
-//   （{"code":0,"msg":"","logid"}，无任何内容帧，客户端只会报 StreamNoEventsError）；
-//   4.0.0 = 405 code 3012 硬拒。报四段 build 版本（= 客户端 exe 的 PE ProductVersion，
-//   4.0.0.10870）或不发版本头（UA 用客户端内置兜底 ZCode/unknown）→ 真 SSE。
-//   billing 链不受此限：带 X-Device-Mid 时三段/四段都通（3001 是缺 mid，不是版本）。
-// 注册表 DisplayVersion 只有三段（4.0.0），发出去就是 3012——所以这里只认 exe 的
-// PE 四段版本，探不到就整体不发版本头，绝不回退任何写死的三段值。
-let planVersionBox = null; // { v: string|null }；null box = 未解析
-let planVersionPromise = null;
-let planVersionProbe = null; // 测试注入：async (exePath) => 版本串（空串 = 读不到）
-
-function planExeCandidates() {
-  // 自定义安装目录优先（2026-11-30 通用机制）：装在 D:/E: 盘的客户端版本指纹不再失明
-  const custom = customExeCandidates('zcode').filter((p) => { try { return fs.existsSync(p); } catch { return false; } });
-  if (custom.length) return custom;
-  if (process.platform !== 'win32') return [];
-  const out = [];
-  if (process.env.LOCALAPPDATA) out.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'ZCode', 'ZCode.exe'));
-  if (process.env.ProgramFiles) out.push(path.join(process.env.ProgramFiles, 'ZCode', 'ZCode.exe'));
-  return out;
-}
-
-function powershellProductVersion(exe) {
-  return new Promise((resolve) => {
-    execFile('powershell.exe', ['-NoProfile', '-Command', `(Get-Item -LiteralPath "${exe}").VersionInfo.ProductVersion`],
-      { encoding: 'utf8', windowsHide: true, timeout: 10000, maxBuffer: 1024 * 1024 },
-      (err, stdout) => resolve(err ? '' : String(stdout).trim()));
-  });
-}
-
-async function detectPlanBuildVersion() {
-  const read = planVersionProbe || powershellProductVersion;
-  for (const exe of planExeCandidates()) {
-    let v = '';
-    try { v = await read(exe); } catch { v = ''; }
-    // 只认四段 build 版本；三段（注册表形态）绝不外发——上游见三段 4.x 直接 3012
-    if (/^\d+\.\d+\.\d+\.\d+$/.test(String(v).trim())) return String(v).trim();
-  }
-  return null;
-}
-
-/** plan 补全指纹版本：exe PE 四段版本；探不到返回 null（调用方应省略版本头） */
-export function zcodePlanVersion() {
-  if (planVersionBox) return Promise.resolve(planVersionBox.v);
-  if (!planVersionPromise) {
-    planVersionPromise = detectPlanBuildVersion()
-      .catch(() => null)
-      .then((v) => { planVersionBox = { v: v || null }; return planVersionBox.v; });
-  }
-  return planVersionPromise;
-}
-/** 测试用：重置 plan 版本缓存（传 undefined 回到未解析态；传值/null 直接定死） */
-export function _resetPlanVersionCache(v) { planVersionBox = v === undefined ? null : { v: v || null }; planVersionPromise = null; }
-/** 测试用：注入 PE 版本读取器（代替 PowerShell 探测） */
-export function _setPlanVersionProbeForTests(fn) { planVersionProbe = typeof fn === 'function' ? fn : null; }
+/** 测试用：覆盖注册表版本探测函数（传 null 恢复默认） */
+export function _setDetectAppVersionForTests(fn) { detectAppVersionOverride = typeof fn === 'function' ? fn : null; appVersionCache = null; appVersionPromise = null; }
 
 // ── HTTP 出口：直连优先 / 代理优先（可切换），任一路成功即返回 ──
 // 代理地址：优先用面板里保存的 proxyUrl（zcode-net.json，0600），没有则退回 HTTPS_PROXY 环境变量
@@ -173,8 +122,13 @@ function netPref() {
       dailyPlanHour: Number.isFinite(j.dailyPlan?.hour) ? Math.round(j.dailyPlan.hour) : null,
       dailyPlanMinute: Number.isFinite(j.dailyPlan?.minute) ? Math.round(j.dailyPlan.minute) : null,
       dailyPlanLastDay: typeof j.dailyPlan?.lastRunDay === 'string' ? j.dailyPlan.lastRunDay : null,
+      dailyPlanWeek: Array.isArray(j.dailyPlan?.week) ? j.dailyPlan.week : null,
+      // 办公小浣熊每日定时签到（独立于 ZCode 计划；同一份 zcode-net.json，各管各的）
+      xhxPlanEnabled: j.xhxPlan?.enabled === true,
+      xhxPlanTime: typeof j.xhxPlan?.time === 'string' ? j.xhxPlan.time : null,
+      xhxPlanLastDay: typeof j.xhxPlan?.lastRunDay === 'string' ? j.xhxPlan.lastRunDay : null,
     };
-  } catch { netPrefCache = { proxyFirst: false, proxyUrl: null, autoClaim: false, autoClaimUntil: null, claimIntervalMin: null, claimWindowMin: null, dailyPlanEnabled: false, dailyPlanHour: null, dailyPlanMinute: null, dailyPlanLastDay: null }; }
+  } catch { netPrefCache = { proxyFirst: false, proxyUrl: null, autoClaim: false, autoClaimUntil: null, claimIntervalMin: null, claimWindowMin: null, dailyPlanEnabled: false, dailyPlanHour: null, dailyPlanMinute: null, dailyPlanLastDay: null, dailyPlanWeek: null, xhxPlanEnabled: false, xhxPlanTime: null, xhxPlanLastDay: null }; }
   return netPrefCache;
 }
 function writeNetPref(p) {
@@ -187,7 +141,13 @@ function writeNetPref(p) {
       enabled: p.dailyPlanEnabled === true,
       hour: p.dailyPlanHour ?? 8,
       minute: p.dailyPlanMinute ?? 0,
+      ...(Array.isArray(p.dailyPlanWeek) ? { week: p.dailyPlanWeek } : {}),
       lastRunDay: p.dailyPlanLastDay || null,
+    },
+    xhxPlan: {
+      enabled: p.xhxPlanEnabled === true,
+      time: p.xhxPlanTime || '09:00',
+      lastRunDay: p.xhxPlanLastDay || null,
     },
   }, null, 2), { mode: 0o600 });
 }
@@ -330,6 +290,37 @@ export function setDailyClaimPlan({ enabled, hour, minute, week } = {}) {
 export function markDailyClaimRan(day) {
   writeNetPref({ ...netPref(), dailyPlanLastDay: String(day || '') });
 }
+
+// ── 办公小浣熊每日定时签到（1.9.0，用户口径）：每天 HH:MM 到点自动跑一轮小浣熊签到 ──
+// 上游每日积分签到强制阿里云滑块：到点由桌面壳隐藏窗口静默过验证（需人工时弹窗），
+// 用户挑「电脑前的时间」（早上 9 点或下班后 20 点）设一个时刻即可。计划落 zcode-net.json
+// 的 xhxPlan 段，与 ZCode 的 dailyPlan 互不影响；防重跑同 dailyPlan（lastRunDay = 本地日历日）。
+/** 小浣熊每日定时计划（enabled 默认关，time 默认 09:00） */
+export function xhxDailyPlan() {
+  const p = netPref();
+  const min = weekSlotMinutes(p.xhxPlanTime);
+  const time = min === null ? '09:00' : fmtSlot(min);
+  return { enabled: p.xhxPlanEnabled === true, time, lastRunDay: p.xhxPlanLastDay };
+}
+export function setXhxDailyPlan({ enabled, time } = {}) {
+  const cur = xhxDailyPlan();
+  let nextTime = cur.time;
+  if (time !== undefined && time !== null && time !== '') {
+    const min = weekSlotMinutes(time);
+    if (min === null) throw new Error('小浣熊定时签到的时刻格式需为 HH:MM（00:00–23:59）');
+    nextTime = fmtSlot(min);
+  }
+  writeNetPref({
+    ...netPref(),
+    xhxPlanEnabled: enabled !== undefined ? enabled === true : cur.enabled,
+    xhxPlanTime: nextTime,
+    xhxPlanLastDay: cur.lastRunDay,
+  });
+}
+/** 记录「本地日历日 <day> 已按计划跑过」（防同日重触发；重启后状态仍在文件里） */
+export function markXhxDailyRan(day) {
+  writeNetPref({ ...netPref(), xhxPlanLastDay: String(day || '') });
+}
 export function setProxyFirst(v) { writeNetPref({ ...netPref(), proxyFirst: v === true }); }
 export function setProxyUrl(u) {
   const t = typeof u === 'string' ? u.trim() : '';
@@ -337,9 +328,50 @@ export function setProxyUrl(u) {
   writeNetPref({ ...netPref(), proxyUrl: t || null });
 }
 
-const envProxy = () => process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || null;
+/** 脱敏代理地址（保留协议/主机/端口，隐藏密码，去掉多余尾斜杠；非法地址回 '***'） */
+export function maskProxyUrl(u) {
+  if (!u || typeof u !== 'string') return null;
+  const trimmed = u.trim();
+  if (!trimmed) return null;
+  try {
+    const x = new URL(trimmed);
+    if (x.password) x.password = '****';
+    return x.toString().replace(/\/$/, '');
+  } catch {
+    return '***';
+  }
+}
+
+/** 环境变量代理来源：按 HTTPS_PROXY > https_proxy > HTTP_PROXY > http_proxy 返回 { name, url } 或 null */
+export function envProxyInfo() {
+  for (const name of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy']) {
+    const raw = process.env[name];
+    if (typeof raw === 'string' && raw.trim()) return { name, url: raw.trim() };
+  }
+  return null;
+}
+
+const envProxy = () => envProxyInfo()?.url || null;
 /** 生效代理：面板保存的优先，其次环境变量 */
 const effectiveProxy = () => proxyUrl() || envProxy();
+
+/** 代理配置状态快照（供 /api/zcode/net 返回，不含明文口令） */
+export function proxyStatus() {
+  const manual = proxyUrl();
+  const env = envProxyInfo();
+  const source = manual ? 'manual' : (env ? 'env' : 'none');
+  const proxyUrlMasked = maskProxyUrl(manual);
+  const envProxyMasked = env ? maskProxyUrl(env.url) : null;
+  return {
+    configured: Boolean(manual),
+    source,
+    proxyUrlMasked,
+    hasEnvProxy: Boolean(env),
+    envProxyName: env ? env.name : null,
+    envProxyMasked,
+    effectiveProxyMasked: proxyUrlMasked || envProxyMasked || null,
+  };
+}
 
 /** 目标是否应绕过代理（loopback / NO_PROXY 后缀匹配） */
 function proxyBypass(url) {
@@ -620,11 +652,18 @@ export function collectPlanMeta(node, out) {
   if (zp && typeof zp === 'object' && typeof zp.plan_id === 'string') {
     const id = zp.plan_id.trim();
     if (id && !out.has(id)) {
-      const grants = (Array.isArray(zp.entitlements) ? zp.entitlements : []).map((e) => {
-        const units = Number(e.grant_units) || 0;
-        const shown = units >= 1e8 ? +(units / 1e8).toFixed(1) + '亿' : units >= 1e4 ? +(units / 1e4).toFixed(1) + '万' : String(units);
-        return `${e.show_name || '额度'} · ${shown} Token（一次性）`;
-      });
+      // 与客户端 rzt 同口径：只认 meter==='model_usage' 的权益，其余（如按次/非模型额度）不算 Token 数。
+      // 2026-12 官方客户端 Weekend Build 成功弹窗（manualClaimPlan.claim.ticket）里的大数字取的就是其中最大 grant_units，
+      // 字段名是 unit_type（不是 unit）。
+      const grants = (Array.isArray(zp.entitlements) ? zp.entitlements : [])
+        .filter((e) => e && e.meter === 'model_usage')
+        .map((e) => {
+          const units = Number(e.grant_units) || 0;
+          const unitType = typeof e.unit_type === 'string' && e.unit_type ? e.unit_type : 'token';
+          const shown = units >= 1e8 ? +(units / 1e8).toFixed(1) + '亿' : units >= 1e4 ? +(units / 1e4).toFixed(1) + '万' : String(units);
+          // 名称优先 show_name（客户端 ticket 同款），兜底 showName（上游有驼峰字段的版本）
+          return `${e.show_name || e.showName || '额度'} · ${shown} ${unitType === 'token' ? 'Token' : unitType}`;
+        });
       out.set(id, {
         name: zp.name || id,
         description: '',
@@ -650,19 +689,44 @@ export async function fetchMarketingClaimPlans(account) {
   const ids = new Set();
   const metas = new Map();
   let lastErr = null;
-  // 三个候选 token 里只有一个是 billing 权限的（真机实测 token#1 有效），逐个试
-  for (const t of candidateTokens(account)) {
+  // 客户端 marketing-touch service 的 query 只带一个身份：Authorization 取「当前登录 token」（oauth access_token，
+  // 没有就留空），不是 billing 的 zcodejwttoken。2026-12 官方客户端源码（host-index marketing service）实证：
+  // headers = { X-Device-Mid, X-Client-Language, X-ZCode-App-Version, [Authorization: Bearer <login token>] }。
+  // 之前拿 claimToken/candidateTokens 试 → 有的账号（只有 oauth 登录、没有 zcodejwttoken）直接跳过，
+  // 拿到 429/空体也当“空投放过”静默吞掉。这里改成：先当前登录 token，再退回 claimToken，逐个试；
+  // 任何非 JSON/HTTP 错误都记进 lastErr（诊断里能看到），不要静默变成空列表。
+  const loginTokens = [];
+  const creds = account?.meta?.credentials || {};
+  try {
+    const secretOpts = defaultSecret(process.env.ZCODE_HOME || os.homedir());
+    const active = (safeDecrypt(creds['oauth:active_provider'], secretOpts) || 'zai').trim();
+    for (const key of [`oauth:${active}:access_token`, 'oauth:zai_cn:access_token', 'oauth:zai:access_token', 'oauth:bigmodel:access_token']) {
+      const t = safeDecrypt(creds[key], secretOpts);
+      if (typeof t === 'string' && t.trim().length > 20 && !loginTokens.includes(t.trim())) loginTokens.push(t.trim());
+    }
+  } catch {}
+  const claimTokens = [];
+  try { const ct = claimToken(account); if (ct && ct.trim() && !loginTokens.includes(ct.trim())) claimTokens.push(ct.trim()); } catch {}
+  const order = [...loginTokens, ...claimTokens];
+  if (!order.length) return { plans: [], error: 'NO_TOKEN' };
+  for (const t of order) {
     try {
+      // 客户端同款精简头：X-Device-Mid + X-Client-Language + X-ZCode-App-Version + Authorization（含 UA 等浏览器风味头）
+      // fetchJsonRace 的 redirect:'manual' 对 3xx 不会自动跟；这里直接看 status，非 2xx 记错继续下一个 token。
       const res = await fetchJsonRace(`${MARKETING_TOUCH_URL}?seq=${Date.now() % 1_000_000}`, {
         headers: await zaiHeaders(t, mid),
         timeoutMs: FETCH_TIMEOUT_MS,
       });
       const text = await res.text();
       let v;
-      try { v = JSON.parse(text); } catch { continue; }
+      try { v = JSON.parse(text); } catch {
+        lastErr = `HTTP ${res.status} ${(text || '').slice(0, 60) || '空响应'}`;
+        continue;
+      }
+      if (!res.ok) { lastErr = `HTTP ${res.status} ${v?.msg || v?.message || ''}`.trim(); continue; }
       if (Number(v?.code) !== 0) { lastErr = v?.msg || `code ${v?.code}`; continue; }
       const deliveries = v?.data?.deliveries;
-      if (!Array.isArray(deliveries) || !deliveries.length) continue;
+      if (!Array.isArray(deliveries) || !deliveries.length) { lastErr = null; continue; }
       for (const d of deliveries) {
         collectClaimActions(d, ids);
         collectPlanMeta(d, metas);
@@ -881,82 +945,8 @@ export function claimToken(account) {
   return t[0];
 }
 
-/* ── 10Router 连接同步的渠道分流（tenrouterAccounts.js 消费） ──
- *
- * 三渠道凭据形状与去向（2026-11-30 定稿，判定依据见任务线）：
- * - zai_cn（ZCode 4.0 国内）：plan JWT（zcodejwttoken，204 字符 HS256 无 exp，吊销靠
- *   token_version 换代）→ 10R `zcode-cn` 连接。10R 自家 OAuth 的 accessToken 就是同一枚
- *   JWT（T-209 真机实测闭环）、反代网关 claimToken 打的也是它——同一凭据同一端点，双边互证。
- * - zai（Z.ai 国际）：coding-plan API key（"{apiKey}.{secretKey}" 组合键）→ 10R `glm` 连接
- *   （10R 自家 OAuth 的 accessToken 也是它；业务 JWT / zcode JWT 都不是聊天凭据，10R 拿到
- *   OAuth token 后还要专门换 key）。key 客户端自己存了两份：config.json 的
- *   builtin:zai-coding-plan（明文）与 credentials 的 account-provider:coding-plan:*:api-key
- *   （enc:v1，本机快照实测）。浏览器登录的快照（zcodeAuth.buildCredentials）不落 key——
- *   缺 key 就跳过，指引重新本机导入补齐。
- * - bigmodel：10R 没有 bigmodel 账号线的连接类型（glm-cn 是纯 apikey 平台密钥形态，
- *   OAuth token 不通用），不硬推。
- *
- * rt 判定：任何渠道都不外推 refresh token。zai_cn 线上游根本不发 rt（10R T-209 实锤）；
- * zai 的 oauth:zai:refresh_token 留在凭据罐里，而凭据罐整体不随同步载荷出本机；10R 的
- * glm/zcode-cn 连接自身也不持有 rt（无 refresh 授权）。plan JWT 换代（用户重登）时 CD 与
- * 10R 两份同时失效，CD 无 rt 可自愈——所以既不是「rotating rt 全量同步」也不需要
- * AutoClaw 式定时重推（CD 不会自主刷新 zcode token，凭据只在用户重登/重导入时变化，
- * 届时手动再同步一次，10R 端按 JWT sub / 同 key 原位更新）。
- */
-
-/** Z.ai coding-plan API key（组合键 "{apiKey}.{secretKey}"）：config.json 的
- *  builtin:zai-coding-plan 明文键优先（candidateTokens 同款扫描），credentials 里
- *  客户端自存的 account-provider:coding-plan:*:api-key（enc:v1）兜底。 */
-function zcodeCodingPlanKey(account, secret, family) {
-  const cfg = account.meta?.config || {};
-  for (const [id, p] of Object.entries(cfg.provider || {})) {
-    const k = p?.options?.apiKey;
-    if (String(id).includes(family) && String(id).includes('coding-plan')
-      && typeof k === 'string' && !k.startsWith('enc:') && /^[^\s]+\.[^\s]+$/.test(k.trim())) {
-      return k.trim();
-    }
-  }
-  const creds = account.meta?.credentials || {};
-  for (const [k, v] of Object.entries(creds)) {
-    if (k.startsWith('account-provider:coding-plan:') && k.includes(family) && k.endsWith(':api-key')) {
-      const t = safeDecrypt(v, secret);
-      if (typeof t === 'string' && /^[^\s]+\.[^\s]+$/.test(t.trim())) return t.trim();
-    }
-  }
-  return null;
-}
-
-/**
- * 同步分流：账号属于哪条 ZCode 渠道、该渠道拿什么凭据推 10R。
- * @returns {{ channel: 'zai_cn'|'zai'|'bigmodel'|null, token: string|null, reason?: string }}
- *   token=null 时 reason 说明为何推不得（进同步摘要的跳过原因）。
- */
-export function zcodeSyncTarget(account) {
-  const creds = account?.meta?.credentials || {};
-  if (!Object.keys(creds).length) {
-    return { channel: null, token: null, reason: '快照里没有 ZCode 凭据（请重新本机导入）' };
-  }
-  const secret = defaultSecret(process.env.ZCODE_HOME || os.homedir());
-  const active = safeDecrypt(creds['oauth:active_provider'], secret) || account.meta?.loginProvider || null;
-  // 判别口径照 zcodeLocal.switchTo：active_provider 与凭据键存在性双路，旧快照没有
-  // loginProvider 字段也能分对渠道（2026-11-30 本机 4 快照实测 2 个缺该字段）
-  const isZaiCn = active === 'zai_cn' || Boolean(creds['oauth:zai_cn:access_token']) || Boolean(creds['oauth:zai_cn:user_info']);
-  const isZai = !isZaiCn && (active === 'zai' || Boolean(creds['oauth:zai:access_token']) || Boolean(creds['oauth:zai:user_info']));
-  if (isZaiCn) {
-    // plan JWT：zcodejwttoken 优先（反代网关同源），oauth:zai_cn:access_token 兜底（billingTokens 同序）
-    for (const key of ['zcodejwttoken', 'oauth:zai_cn:access_token']) {
-      const t = safeDecrypt(creds[key], secret);
-      if (typeof t === 'string' && t.trim().length > 20) return { channel: 'zai_cn', token: t.trim() };
-    }
-    return { channel: 'zai_cn', token: null, reason: '快照里没有可用的 plan JWT（请在 ZCode 重新登录后重新导入）' };
-  }
-  if (isZai) {
-    const key = zcodeCodingPlanKey(account, secret, 'zai');
-    if (key) return { channel: 'zai', token: key };
-    return { channel: 'zai', token: null, reason: '快照里没有 Z.ai coding-plan API key（10R 的 glm 连接只认它；在 ZCode 客户端登录该号后重新本机导入可补齐）' };
-  }
-  return { channel: 'bigmodel', token: null, reason: '10R 暂不支持 bigmodel 账号线（glm-cn 只收平台 API key 形态），不硬推' };
-}
+// 10Router 账号连接同步（zcodeSyncTarget / zcodeCodingPlanKey）已移除，不再推送 ZCode 到 10Router；
+// 本地 ZCode 账号管理、切换账号、活动领取与额度查询完整保留。
 
 const iso = (ms) => (Number.isFinite(Number(ms)) && Number(ms) > 0 ? new Date(Number(ms)).toISOString() : null);
 

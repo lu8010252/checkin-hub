@@ -89,7 +89,7 @@ export function buildTokenHarborPayload(accounts, { now = Date.now() } = {}) {
     payload.plan = 'Free Tier';
     if (failed) payload.label = t('Token Harbor Free（{n} 个会话读取失败）', { n: failed }).slice(0, 100);
   } else {
-    payload.message = t('Token Harbor 账号会话失效或未捕获，请在 CreditDaddy「账号会话」页重新登录捕获');
+    payload.message = t('Token Harbor 账号会话失效或未捕获，请在 CreditDaddy「网页会话」页重新登录捕获');
   }
   assertScalarOnly(payload, 'tokenharbor');
   return payload;
@@ -379,11 +379,34 @@ export async function runQuotaPush({ endpoint, key, accounts, fetchImpl, onlySou
     }
   }
 
-  // 1. tokenharbor（issue #24：TH 免费额度网页读数）
+  // 1. tokenharbor（issue #24：TH 免费额度）
+  // 2026-12 实测：dashboard SSR 不再含 Free allowance，改为优先 live 拉 /api/me/free-tier
+  // 并顺手 persistLive 保鲜；401/403 标 dead 且不回退旧快照；其余异常 fail-soft 保留旧快照。
   const thAccounts = (accounts || []).filter((a) => a.provider === 'tokenharbor' && a.meta?.cookieSiteId);
   if (thAccounts.length && (!only || only.includes('tokenharbor'))) {
     try {
-      const payload = buildTokenHarborPayload(thAccounts);
+      const { fetchTokenHarborFreeTier } = await import('./cookieSites.js');
+      const liveAccounts = [];
+      for (const a of thAccounts) {
+        const cookie = String(a.meta?.cookieSiteSession?.cookie || a.token || '').trim();
+        if (!cookie || (!only && deadSkip(a))) {
+          liveAccounts.push(a);
+          continue;
+        }
+        const ft = await fetchTokenHarborFreeTier(cookie, { fetchImpl }).catch(() => null);
+        if (ft?.ok && ft.quota) {
+          const snap = { ...ft.quota, at: new Date().toISOString() };
+          persistLive(a, { quotaSnapshot: snap });
+          probeMark(a, true);
+          liveAccounts.push({ ...a, meta: { ...(a.meta || {}), quotaSnapshot: snap } });
+        } else if (ft?.authExpired) {
+          probeMark(a, false, ft.error || '会话失效');
+          liveAccounts.push({ ...a, meta: { ...(a.meta || {}), quotaSnapshot: null } });
+        } else {
+          liveAccounts.push(a);
+        }
+      }
+      const payload = buildTokenHarborPayload(liveAccounts);
       const r = await pushOne({ endpoint, key, source: 'tokenharbor', payload, fetchImpl, refreshUrl: await rurl('tokenharbor') });
       results.push({ source: 'tokenharbor', status: 'ok', entries: r.entries });
       logger.info('10R', '额度卡已推送：tokenharbor（{n} 行）', { n: r.entries ?? (Object.keys(payload.quotas || {}).length || 0) });
@@ -425,6 +448,48 @@ export async function runQuotaPush({ endpoint, key, accounts, fetchImpl, onlySou
         }
       }
       const { payload } = buildXiaomiMimoQuotaPayload(a, liveData);
+      try {
+        assertScalarOnly(payload, source);
+        const r = await pushOne({ endpoint, key, source, payload, fetchImpl, refreshUrl: await rurl(source) });
+        results.push({ source, status: 'ok', entries: r.entries });
+        logger.info('10R', '额度卡已推送：{source}（{n} 行）', { source, n: r.entries ?? (Object.keys(payload.quotas || {}).length || 0) });
+      } catch (e) {
+        results.push({ source, status: 'failed', error: e.message });
+        logger.warn('10R', '额度卡推送失败 {source}:{err}', { source, err: e.message });
+      }
+    }
+  }
+
+  // 2b. deepseek（DeepSeek 开放平台网页会话余额卡；支持负余额以欠费文案卡推给 10R）
+  const dsAccounts = (accounts || []).filter((a) => (a.provider === 'deepseek' || a.meta?.cookieSiteId === 'deepseek') && (a.meta?.deepseekSession?.token || a.token));
+  if (dsAccounts.length) {
+    const { fetchDeepseekSummary, deepseekSnapshot, buildDeepseekQuotaPayload } = await import('./deepseekClient.js');
+    for (const a of dsAccounts) {
+      const { source } = buildDeepseekQuotaPayload(a);
+      if (only && !only.includes(source)) continue;
+      const skipDead = !only && deadSkip(a);
+      let liveData = null;
+      if (skipDead) {
+        liveData = { error: '会话已失效（后台低频重试等待中，跳过本轮 live 拉取）', authInvalid: true };
+      } else {
+        const tok = a.meta?.deepseekSession?.token || a.token;
+        try {
+          const s = await fetchDeepseekSummary(tok, { fetchImpl });
+          if (s.ok) {
+            liveData = s;
+            const at = new Date().toISOString();
+            persistLive(a, {
+              deepseekBalance: deepseekSnapshot(s, at),
+              quotaSnapshot: { used: 0, total: s.totalBalance, currency: s.currency, isCreditBalance: true, allowNegative: true, at },
+            });
+          } else liveData = liveError(s);
+          probeMark(a, s.ok, s.error);
+        } catch (err) {
+          liveData = { error: err.message };
+          probeMark(a, false, err.message);
+        }
+      }
+      const { payload } = buildDeepseekQuotaPayload(a, liveData);
       try {
         assertScalarOnly(payload, source);
         const r = await pushOne({ endpoint, key, source, payload, fetchImpl, refreshUrl: await rurl(source) });
@@ -572,7 +637,7 @@ export async function runQuotaPush({ endpoint, key, accounts, fetchImpl, onlySou
   //     四桶构成（每日/每月/奖励/加油包）detailOnly，会话失效（401/code 200001）降级 message 卡。
   const xhxAccounts = (accounts || []).filter((a) => (a.provider === 'xiaohuanxiong' || a.meta?.cookieSiteId === 'xiaohuanxiong') && a.token);
   if (xhxAccounts.length) {
-    const { fetchRaccoonBalance, raccoonSnapshot, buildXhxQuotaPayload } = await import('./xiaohuanxiongClient.js');
+    const { fetchRaccoonBalance, fetchRaccoonClaimQualification, raccoonSnapshot, buildXhxQuotaPayload } = await import('./xiaohuanxiongClient.js');
     for (const a of xhxAccounts) {
       const { source } = buildXhxQuotaPayload(a);
       if (only && !only.includes(source)) continue;
@@ -595,6 +660,16 @@ export async function runQuotaPush({ endpoint, key, accounts, fetchImpl, onlySou
           liveData = { error: err.message };
           probeMark(a, false, err.message);
         }
+        // 顺带读上游「今日已领」权威状态（setting_info.daily_point_claim）落库：
+        // 本地签到记忆只知道「CD 领过」，用户在官网/客户端手动领的那次一律看不见——
+        // 于是面板挂着「未领取」、点「立即签到」又去弹滑块（2026-12-25 用户反馈）。
+        // 额度轮每轮都跑，徽章最迟一轮内翻正；读失败保留旧值（null 不覆盖）。
+        try {
+          const q = await fetchRaccoonClaimQualification(a.token, { fetchImpl });
+          if (q && !q.authExpired && q.status) {
+            persistLive(a, { xhxClaim: { status: q.status, businessDate: q.businessDate || null, points: q.points ?? null, at: new Date().toISOString() } });
+          }
+        } catch { /* 资格端点异常不影响额度卡推送 */ }
       }
       const { payload } = buildXhxQuotaPayload(a, liveData);
       try {

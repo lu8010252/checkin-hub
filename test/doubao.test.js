@@ -24,7 +24,7 @@ const DETAIL_SIGNED = {
           checked_in_today: true,
           continuous_days: 3,
           last_checkin_date: '2026-10-20',
-          reward: { reward_amount: 200, reward_type: 'quota_grant' },
+          reward: { reward_amount: 400, reward_type: 'quota_grant' },
           reward_status: 3,
           total_days: 3,
         },
@@ -48,7 +48,7 @@ const DETAIL_UNSIGNED = {
           checked_in_today: false,
           continuous_days: 2,
           last_checkin_date: '2026-10-19',
-          reward: { reward_amount: 200, reward_type: 'quota_grant' },
+          reward: { reward_amount: 400, reward_type: 'quota_grant' },
           total_days: 2,
         },
       },
@@ -64,7 +64,7 @@ const CLAIM_OK = {
     checkin_date: '2026-10-20',
     continuous_days: 3,
     idempotent: false,
-    reward_amount: 200,
+    reward_amount: 400,
     reward_code: 'quota_grant',
     reward_status: 3,
     reward_type: 'quota_grant',
@@ -114,11 +114,37 @@ function stubFetch(handler) {
 
 const mkRes = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'Content-Type': 'application/json' } });
 
+// issue #90：官方「订阅与额度管理」可用额度余额样例（累计领取 2600，已消耗 2200，剩余 400）
+const QUOTA_BALANCE = {
+  code: 0,
+  msg: '',
+  data: {
+    groups: [{
+      category: 3, title: '赠送',
+      items: [
+        { category: 3, display_name: '活动赠送额度', total_amount: '200', used_amount: '0', used_percent: 0 },
+        { category: 3, display_name: '活动赠送额度', total_amount: '200', used_amount: '0', used_percent: 0 },
+      ],
+    }],
+    summaries: [{ category: 3, title: '赠送', remaining_amount: '400' }],
+    total_remaining_amount: '400',
+  },
+};
+
+/** 按 URL 分流 detail（签到状态）/ quota_balance/detail（可用额度）*/
+const byDoubaoUrl = (url, init) => {
+  const u = String(url);
+  if (u.includes('/quota_balance/detail/')) return mkRes(QUOTA_BALANCE);
+  if (u.includes('/detail/')) return mkRes(DETAIL_SIGNED);
+  throw new Error('unexpected url ' + u);
+};
+
 test('fetchDoubaoStatus：已签场景（checked_in_today=true，连续天数与总额解析）', async () => {
-  let seen = null;
+  const seen = [];
   const restore = stubFetch(async (url, init) => {
-    seen = { url, method: init.method, body: init.body, headers: init.headers };
-    return mkRes(DETAIL_SIGNED);
+    const u = String(url);
+    seen.push({ url: u, method: init.method, body: init.body, headers: init.headers });
+    return byDoubaoUrl(u, init);
   });
   try {
     const st = await dc.fetchDoubaoStatus('sid=ABC');
@@ -127,11 +153,17 @@ test('fetchDoubaoStatus：已签场景（checked_in_today=true，连续天数与
     assert.equal(st.checkin.checkedIn, true);
     assert.equal(st.checkin.continuousDays, 3);
     assert.equal(st.checkin.lastDate, '2026-10-20');
-    assert.equal(st.checkin.rewardAmount, 200);
-    assert.equal(st.totalAmount, 600);
-    assert.equal(seen.method, 'POST');
-    assert.deepEqual(JSON.parse(seen.body), { campaign_group_code: 'pc_incentive_task_mvp_v3' });
-    assert.equal(seen.headers.Cookie, 'sid=ABC');
+    assert.equal(st.checkin.rewardAmount, 400);
+    assert.equal(st.totalAmount, 400, '体验额度取官方可用余额，不是累计领取 600');
+    assert.equal(st.totalEarned, 600, '累计领取点数单独留档');
+    assert.equal(seen.length, 2, 'detail 查签到 + quota_balance/detail 查余额');
+    const detail = seen.find((s) => s.url.includes('/campaign/v3/detail/'));
+    const balance = seen.find((s) => s.url.includes('/quota_balance/detail/'));
+    assert.ok(detail && balance);
+    assert.equal(detail.method, 'POST');
+    assert.deepEqual(JSON.parse(detail.body), { campaign_group_code: 'pc_incentive_task_mvp_v3' });
+    assert.deepEqual(JSON.parse(balance.body), { product_line: 'membership' });
+    assert.equal(balance.headers.Cookie, 'sid=ABC');
   } finally { restore(); }
 });
 
@@ -145,12 +177,13 @@ test('fetchDoubaoStatus：会话失效（code 710012001 → auth=false）', asyn
   } finally { restore(); }
 });
 
-test('checkinDoubao：未签 → landing/checkin 成功（+200 额度，连续天数 +1）', async () => {
+test('checkinDoubao：未签 → landing/checkin 成功（+400 额度，连续天数 +1）', async () => {
   const calls = [];
   let claimPayload = null;
   const restore = stubFetch(async (url, init) => {
     calls.push(String(url));
-    if (url.includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
+    if (String(url).includes('/quota_balance/detail/')) return mkRes(QUOTA_BALANCE);
+    if (String(url).includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
     if (url.includes('/landing/checkin')) {
       claimPayload = JSON.parse(init.body);
       return mkRes(CLAIM_OK);
@@ -160,9 +193,9 @@ test('checkinDoubao：未签 → landing/checkin 成功（+200 额度，连续�
   try {
     const r = await dc.checkinDoubao({ id: 'db1', name: '豆包A', provider: 'doubao', meta: { cookieSiteSession: { cookie: 'sid=X' } } });
     assert.equal(r.status, 'checked-in');
-    assert.equal(r.claimedAmount, 200);
+    assert.equal(r.claimedAmount, 400);
     assert.match(r.message, /连续 3 天/);
-    assert.equal(calls.length, 2, '先 detail 后 checkin');
+    assert.equal(calls.length, 3, '先 detail + quota_balance/detail 后 checkin');
     assert.deepEqual(claimPayload, { scene: 'pc_incentive_task_mvp_v3' });
   } finally { restore(); }
 });
@@ -171,18 +204,20 @@ test('checkinDoubao：已签 → already（不打 claim）', async () => {
   const calls = [];
   const restore = stubFetch(async (url) => {
     calls.push(String(url));
+    if (String(url).includes('/quota_balance/detail/')) return mkRes(QUOTA_BALANCE);
     return mkRes(DETAIL_SIGNED);
   });
   try {
     const r = await dc.checkinDoubao({ id: 'db1', name: '豆包A', provider: 'doubao', meta: { cookieSiteSession: { cookie: 'sid=X' } } });
     assert.equal(r.status, 'already');
-    assert.equal(calls.length, 1, 'detail 查完即返回');
+    assert.equal(calls.length, 2, 'detail + quota_balance/detail 查完即返回');
   } finally { restore(); }
 });
 
 test('checkinDoubao：claim 返回 idempotent=true → already（服务端幂等去重）', async () => {
   const restore = stubFetch(async (url) => {
-    if (url.includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
+    if (String(url).includes('/quota_balance/detail/')) return mkRes(QUOTA_BALANCE);
+    if (String(url).includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
     return mkRes(CLAIM_IDEMPOTENT);
   });
   try {
@@ -194,7 +229,8 @@ test('checkinDoubao：claim 返回 idempotent=true → already（服务端幂等
 
 test('checkinDoubao：claim 返回 biz_error code 3 → failed 且展示业务友好文案', async () => {
   const restore = stubFetch(async (url) => {
-    if (url.includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
+    if (String(url).includes('/quota_balance/detail/')) return mkRes(QUOTA_BALANCE);
+    if (String(url).includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
     return mkRes(CLAIM_BIZ_WARNING);
   });
   try {
@@ -206,7 +242,8 @@ test('checkinDoubao：claim 返回 biz_error code 3 → failed 且展示业务�
 
 test('checkinDoubao：claim 返回 biz_error code 4 → already（服务端已发放）', async () => {
   const restore = stubFetch(async (url) => {
-    if (url.includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
+    if (String(url).includes('/quota_balance/detail/')) return mkRes(QUOTA_BALANCE);
+    if (String(url).includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
     return mkRes(CLAIM_BIZ_ALREADY);
   });
   try {
@@ -257,7 +294,8 @@ test('cookieSites 配置表的 provider 全部在 PROVIDERS 白名单（豆包�
 
 test('doubaoClient：支持 account.token 作为会话 Cookie 兜底', async () => {
   const restore = stubFetch(async (url) => {
-    if (url.includes('/detail/')) return mkRes(DETAIL_SIGNED);
+    if (String(url).includes('/quota_balance/detail/')) return mkRes(QUOTA_BALANCE);
+    if (String(url).includes('/detail/')) return mkRes(DETAIL_SIGNED);
     throw new Error('unexpected url');
   });
   try {
@@ -313,7 +351,8 @@ test('checkinDoubao：携带桌面设备上下文时使用 582478/pc_client 参�
   const seen = [];
   const restore = stubFetch(async (url, init) => {
     seen.push({ url: String(url), headers: init.headers });
-    if (url.includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
+    if (String(url).includes('/quota_balance/detail/')) return mkRes(QUOTA_BALANCE);
+    if (String(url).includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
     if (url.includes('/landing/checkin')) return mkRes(CLAIM_OK);
     throw new Error('unexpected url ' + url);
   });
@@ -329,7 +368,7 @@ test('checkinDoubao：携带桌面设备上下文时使用 582478/pc_client 参�
       },
     });
     assert.equal(r.status, 'checked-in');
-    assert.equal(seen.length, 2);
+    assert.equal(seen.length, 3, 'detail + quota_balance/detail + landing/checkin');
     for (const req of seen) {
       const u = new URL(req.url);
       assert.equal(u.searchParams.get('aid'), '582478');
@@ -345,7 +384,8 @@ test('checkinDoubao：携带桌面设备上下文时使用 582478/pc_client 参�
 
 test('checkinDoubao：服务端返回 710010702 / checked_in=false → failed 且提示明确', async () => {
   let restore = stubFetch(async (url) => {
-    if (url.includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
+    if (String(url).includes('/quota_balance/detail/')) return mkRes(QUOTA_BALANCE);
+    if (String(url).includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
     return mkRes({ data: null, code: 710010702, msg: '系统错误', message: 'system error' });
   });
   try {
@@ -355,7 +395,8 @@ test('checkinDoubao：服务端返回 710010702 / checked_in=false → failed �
   } finally { restore(); }
 
   restore = stubFetch(async (url) => {
-    if (url.includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
+    if (String(url).includes('/quota_balance/detail/')) return mkRes(QUOTA_BALANCE);
+    if (String(url).includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
     return mkRes({ code: 0, data: { checked_in: false }, msg: '' });
   });
   try {
@@ -368,19 +409,25 @@ test('checkinDoubao：服务端返回 710010702 / checked_in=false → failed �
 test('checkinDoubao：服务端返回 710010702 时自动通过本机客户端自动化突破签到', async () => {
   const { _setCdpForTests } = await import('../src/doubaoLocal.js');
   let restore = stubFetch(async (url) => {
-    if (url.includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
+    if (String(url).includes('/quota_balance/detail/')) return mkRes(QUOTA_BALANCE);
+    if (String(url).includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
     return mkRes({ data: null, code: 710010702, msg: '系统错误', message: 'system error' });
   });
-  _setCdpForTests(async () => ({
-    status: 'checked-in',
-    claimedAmount: 200,
-    message: '通过豆包客户端完成签到，+200 额度',
-  }));
+  let seenRewardAmount = null;
+  _setCdpForTests(async (opts) => {
+    seenRewardAmount = opts?.rewardAmount;
+    return {
+      status: 'checked-in',
+      claimedAmount: opts?.rewardAmount || 400,
+      message: `通过豆包客户端完成签到，+${opts?.rewardAmount || 400} 额度`,
+    };
+  });
   try {
     const r = await dc.checkinDoubao({ id: 'db1', name: '豆包A', provider: 'doubao', token: 'sid=X' });
+    assert.equal(seenRewardAmount, 400, '风控代点应透传 detail 的 rewardAmount');
     assert.equal(r.status, 'checked-in');
-    assert.equal(r.claimedAmount, 200);
-    assert.match(r.message, /通过豆包客户端完成签到/);
+    assert.equal(r.claimedAmount, 400);
+    assert.match(r.message, /通过豆包客户端完成签到，\+400 额度/);
   } finally {
     restore();
     _setCdpForTests(null);
@@ -401,7 +448,7 @@ const RISK_BODY = { data: null, code: 710010702, msg: '系统错误', message: '
 /** 风控场景跑一次签到：CDP 兜底结果由 cdpRet 注入（null = 不打代点通道） */
 async function riskCheckin(cdpRet, opts = {}) {
   const { _setCdpForTests } = await import('../src/doubaoLocal.js');
-  const restore = stubFetch(async (url) => (url.includes('/detail/') ? mkRes(DETAIL_UNSIGNED) : mkRes(RISK_BODY)));
+  const restore = stubFetch(async (url) => (String(url).includes('/quota_balance/detail/') ? mkRes(QUOTA_BALANCE) : (String(url).includes('/detail/') ? mkRes(DETAIL_UNSIGNED) : mkRes(RISK_BODY))));
   if (cdpRet) _setCdpForTests(async () => cdpRet);
   try {
     return await dc.checkinDoubao({ id: opts.id || 'db_risk', name: '豆包A', provider: 'doubao', token: 'sid=X' }, opts.options || {});
@@ -497,7 +544,7 @@ test('风控失败：localFallback:false 时不打代点通道，只给风控本
   const { _setCdpForTests } = await import('../src/doubaoLocal.js');
   let called = 0;
   _setCdpForTests(async () => { called++; return { status: 'failed', reason: 'result_unconfirmed' }; });
-  const restore = stubFetch(async (url) => (url.includes('/detail/') ? mkRes(DETAIL_UNSIGNED) : mkRes(RISK_BODY)));
+  const restore = stubFetch(async (url) => (String(url).includes('/quota_balance/detail/') ? mkRes(QUOTA_BALANCE) : (String(url).includes('/detail/') ? mkRes(DETAIL_UNSIGNED) : mkRes(RISK_BODY))));
   try {
     const r = await dc.checkinDoubao(
       { id: 'db_nofb', name: '豆包A', provider: 'doubao', token: 'sid=X' },
@@ -533,7 +580,7 @@ test('风控结果落 lastResult（riskBlocked/riskBrief 随行）且签到接�
   _setCdpForTests(async () => ({ status: 'failed', reason: 'result_unconfirmed' }));
   let daemon;
   try {
-    globalThis.fetch = async (url) => (String(url).includes('/detail/') ? mkRes(DETAIL_UNSIGNED) : mkRes(RISK_BODY));
+    globalThis.fetch = async (url) => (String(url).includes('/quota_balance/detail/') ? mkRes(QUOTA_BALANCE) : (String(url).includes('/detail/') ? mkRes(DETAIL_UNSIGNED) : mkRes(RISK_BODY)));
     daemon = await import('../src/daemon.js');
     const { server, port } = await daemon.startDaemon(0, '127.0.0.1');
     try {
@@ -590,6 +637,7 @@ test('重探读到上游已签 → 落 lastResult(already) + todayDone，且 /ap
   const seen = [];
   globalThis.fetch = async (url, init) => {
     seen.push(String(url));
+    if (String(url).includes('/quota_balance/detail/')) return mkRes(QUOTA_BALANCE);
     if (String(url).includes('/detail/')) return mkRes(DETAIL_SIGNED);
     return mkRes({ code: 0 });
   };
@@ -608,13 +656,13 @@ test('重探读到上游已签 → 落 lastResult(already) + todayDone，且 /ap
       const rp = await call('POST', '/api/cookie-sites/doubao/reprobe', { accountId: accId });
       assert.equal(rp.status, 200, '重探应成功：' + JSON.stringify(rp.body));
       assert.equal(rp.body.results[0].ok, true, '上游会话有效');
-      assert.equal(rp.body.results[0].balance, 600, '体验额度照旧回填');
+      assert.equal(rp.body.results[0].balance, 400, '体验额度按官方可用余额回填（非累计领取 600）');
 
       const row = JSON.parse(fs.readFileSync(path.join(home, 'accounts.json'), 'utf8')).find((a) => a.id === accId);
       assert.equal(row.lastResult?.status, 'already',
         '上游已签必须落 lastResult=already——此前恒 null，面板徽章停在「未领取」与日志矛盾');
       assert.match(row.lastResult.message, /已签到/);
-      assert.equal(row.lastResult.amount, 200, '签到发放额随上游 reward 落库（徽章带 +N）');
+      assert.equal(row.lastResult.amount, 400, '签到发放额随上游 reward 落库（徽章带 +N）');
       assert.ok(row.lastCheckin, 'lastCheckin 补记');
 
       const st = JSON.parse(fs.readFileSync(path.join(home, 'state.json'), 'utf8'));
@@ -625,7 +673,7 @@ test('重探读到上游已签 → 落 lastResult(already) + todayDone，且 /ap
         '面板按 todayByProduct[product] 比对徽章，两处日界必须同源（缺 doubao 键时回退 Qoder 10 点界，0–10 点必然错开）');
 
       // 未签场景不得反填 failed（真实失败结果不能被一次重探冲掉）
-      globalThis.fetch = async (url) => (String(url).includes('/detail/') ? mkRes(DETAIL_UNSIGNED) : mkRes({ code: 0 }));
+      globalThis.fetch = async (url) => (String(url).includes('/quota_balance/detail/') ? mkRes(QUOTA_BALANCE) : (String(url).includes('/detail/') ? mkRes(DETAIL_UNSIGNED) : mkRes({ code: 0 })));
       await call('POST', '/api/cookie-sites/doubao/reprobe', { accountId: accId });
       const row2 = JSON.parse(fs.readFileSync(path.join(home, 'accounts.json'), 'utf8')).find((a) => a.id === accId);
       assert.equal(row2.lastResult.status, 'already', '未签时保留上一次结果，不写 failed');
@@ -634,6 +682,304 @@ test('重探读到上游已签 → 落 lastResult(already) + todayDone，且 /ap
     }
   } finally {
     globalThis.fetch = real;
+    process.env.CREDITDADDY_HOME = savedHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// issue #90 回归：可用额度必须取 quota_balance/detail，绝不能拿活动累计领取点数冒充余额
+test('fetchDoubaoStatus：累计领取 2600 / 余额 400 时总余额读 400，不回退到累计点数', async () => {
+  const restore = stubFetch(async (url) => {
+    const u = String(url);
+    if (u.includes('/quota_balance/detail/')) return mkRes(QUOTA_BALANCE);
+    if (u.includes('/campaign/v3/detail/')) return mkRes({ ...DETAIL_SIGNED, data: { ...DETAIL_SIGNED.data, progress: { total_amount: 2600 } } });
+    throw new Error('unexpected url ' + u);
+  });
+  try {
+    const st = await dc.fetchDoubaoStatus('sid=ABC');
+    assert.equal(st.totalAmount, 400, '展示给用户的体验额度 = 官方可用额度');
+    assert.equal(st.totalEarned, 2600, '累计领取点数仅作诊断留档');
+    assert.equal(st.checkin.rewardAmount, 400);
+  } finally { restore(); }
+});
+
+test('fetchDoubaoQuotaBalance：余额接口失败 / 登录失效时返回 null，不拿累计点数兜底', async () => {
+  let restore = stubFetch(async () => mkRes({ code: 710012001, data: null, msg: '登录已过期' }));
+  try {
+    assert.equal(await dc.fetchDoubaoQuotaBalance('bad'), null);
+  } finally { restore(); }
+  restore = stubFetch(async () => new Response('not json', { status: 200 }));
+  try {
+    assert.equal(await dc.fetchDoubaoQuotaBalance('sid=ABC'), null);
+  } finally { restore(); }
+});
+
+test('fetchDoubaoQuotaBalance：无 total_remaining_amount 时按逐包 total_amount - used_amount 求和', async () => {
+  const restore = stubFetch(async () => mkRes({
+    code: 0,
+    data: {
+      groups: [{ category: 3, items: [
+        { total_amount: '200', used_amount: '50' },
+        { total_amount: '400', used_amount: '100' },
+      ] }],
+    },
+  }));
+  try {
+    assert.equal(await dc.fetchDoubaoQuotaBalance('sid=ABC'), 450);
+  } finally { restore(); }
+});
+
+test('fetchDoubaoQuotaBalance：千分位逗号 "1,366" + 活动赠送/每日签到混合 + 过期过滤', async () => {
+  const mixedPayload = {
+    code: 0,
+    msg: '',
+    data: {
+      groups: [{
+        category: 3,
+        title: '赠送',
+        items: [
+          { category: 3, display_name: '活动赠送额度', end_time: 1798728522494, total_amount: '200', used_amount: '0' },
+          { category: 3, display_name: '活动赠送额度', end_time: 1798817139898, total_amount: '200', used_amount: '0' },
+          { category: 3, display_name: '每日签到赠送', end_time: 1801055130105, total_amount: '400', used_amount: '0' },
+          { category: 3, display_name: '每日签到赠送', end_time: 1801216938660, total_amount: '200', used_amount: '0' },
+          { category: 3, display_name: '活动赠送额度', end_time: 1801217265155, total_amount: '166', used_amount: '0' },
+          { category: 3, display_name: '每日签到赠送', end_time: 1801299530242, total_amount: '200', used_amount: '0' },
+        ],
+      }],
+      summaries: [{ category: 3, remaining_amount: '1,366', title: '赠送' }],
+      total_remaining_amount: '1,366',
+    },
+  };
+  const beforeFirstExpiry = 1798728522494 - 60_000;
+  const afterFirstExpiry = 1798728522494 + 60_000;
+
+  let restore = stubFetch(async () => mkRes(mixedPayload));
+  try {
+    assert.equal(await dc.fetchDoubaoQuotaBalance('sid=ABC', '', null, { now: beforeFirstExpiry }), 1366, '全部未过期应返回 1366');
+    assert.equal(await dc.fetchDoubaoQuotaBalance('sid=ABC', '', null, { now: afterFirstExpiry }), 1166, '汇总含已过期包时应剔除过期 200');
+  } finally { restore(); }
+
+  // 服务端汇总已剔除过期包时不得重复扣减
+  restore = stubFetch(async () => mkRes({
+    ...mixedPayload,
+    data: { ...mixedPayload.data, total_remaining_amount: '1,166' },
+  }));
+  try {
+    assert.equal(await dc.fetchDoubaoQuotaBalance('sid=ABC', '', null, { now: afterFirstExpiry }), 1166, '不得重复扣减已从汇总剔除的过期包');
+  } finally { restore(); }
+
+  // 汇总不可解析/缺失 + 明细含千分位、部分已用、超用钳制、已过期（含 10 位秒时间戳）
+  restore = stubFetch(async () => mkRes({
+    code: 0,
+    data: {
+      total_remaining_amount: '--',
+      groups: [{
+        category: 3,
+        items: [
+          { display_name: '活动赠送额度', end_time: Math.floor(afterFirstExpiry / 1000) - 120, total_amount: '200', used_amount: '0' },
+          { display_name: '活动赠送额度', end_time: afterFirstExpiry + 86_400_000, total_amount: '1,000', used_amount: '250' },
+          { display_name: '每日签到赠送', end_time: afterFirstExpiry + 86_400_000, total_amount: '400', used_amount: '500' },
+          { display_name: '每日签到赠送', end_time: 0, total_amount: '166', used_amount: '0' },
+        ],
+      }],
+    },
+  }));
+  try {
+    assert.equal(await dc.fetchDoubaoQuotaBalance('sid=ABC', '', null, { now: afterFirstExpiry }), 916, '回退逐包求和：剔除过期 200，剩余 750 + 0 + 166 = 916');
+  } finally { restore(); }
+
+  // 全部过期时返回 0，不返回 null
+  restore = stubFetch(async () => mkRes({
+    code: 0,
+    data: {
+      groups: [{ category: 3, items: [{ end_time: 1798728522494, total_amount: '200', used_amount: '0' }] }],
+    },
+  }));
+  try {
+    assert.equal(await dc.fetchDoubaoQuotaBalance('sid=ABC', '', null, { now: afterFirstExpiry }), 0);
+  } finally { restore(); }
+
+  // 汇总与明细均缺失/不可解析时返回 null
+  restore = stubFetch(async () => mkRes({ code: 0, data: { total_remaining_amount: 'N/A', groups: [] } }));
+  try {
+    assert.equal(await dc.fetchDoubaoQuotaBalance('sid=ABC'), null);
+  } finally { restore(); }
+});
+
+test('fetchDoubaoStatus：千分位余额 "1,366" 与累计领取 3566 同时正确解析', async () => {
+  const restore = stubFetch(async (url) => {
+    const u = String(url);
+    if (u.includes('/quota_balance/detail/')) {
+      return mkRes({ code: 0, data: { total_remaining_amount: '1,366', groups: [] } });
+    }
+    if (u.includes('/campaign/v3/detail/')) {
+      return mkRes({ ...DETAIL_SIGNED, data: { ...DETAIL_SIGNED.data, progress: { total_amount: 3566 } } });
+    }
+    throw new Error('unexpected url ' + u);
+  });
+  try {
+    const st = await dc.fetchDoubaoStatus('sid=ABC');
+    assert.equal(st.totalAmount, 1366);
+    assert.equal(st.totalEarned, 3566);
+  } finally { restore(); }
+});
+
+test('providers.doubao.quota：余额不可用时抛 quotaUnavailable，不展示累计点数', async () => {
+  const { productImpl } = await import('../src/providers.js');
+  const restore = stubFetch(async (url) => {
+    const u = String(url);
+    if (u.includes('/quota_balance/detail/')) return new Response('not json', { status: 200 });
+    if (u.includes('/campaign/v3/detail/')) return mkRes({ ...DETAIL_SIGNED, data: { ...DETAIL_SIGNED.data, progress: { total_amount: 2600 } } });
+    throw new Error('unexpected url ' + u);
+  });
+  try {
+    await assert.rejects(
+      () => productImpl('doubao').quota({ id: 'db1', name: '豆包A', provider: 'doubao', token: 'sid=ABC' }),
+      (e) => e.quotaUnavailable === true
+    );
+  } finally { restore(); }
+});
+
+test('checkinDoubao：detail 与 claim 均缺 reward_amount 时兜底 200', async () => {
+  const restore = stubFetch(async (url) => {
+    const u = String(url);
+    if (u.includes('/quota_balance/detail/')) return mkRes(QUOTA_BALANCE);
+    if (u.includes('/detail/')) return mkRes({
+      code: 0,
+      data: {
+        tasks: [{ task_kind: 'daily_signin', daily_checkin: { checked_in_today: false, continuous_days: 1 } }],
+        progress: { total_amount: 400 },
+      },
+    });
+    if (u.includes('/landing/checkin')) return mkRes({ code: 0, data: { checked_in: true, continuous_days: 2 } });
+    throw new Error('unexpected url ' + u);
+  });
+  try {
+    const r = await dc.checkinDoubao({ id: 'db_fallback', name: '豆包A', provider: 'doubao', token: 'sid=X' });
+    assert.equal(r.status, 'checked-in');
+    assert.equal(r.claimedAmount, 200);
+    assert.match(r.message, /\+200 额度/);
+  } finally { restore(); }
+});
+
+test('豆包轮签防风控：账号间随机停顿 4–12s（注入 sleep），memoized 跳过不停顿', async () => {
+  const { runCheckinTick, _setCheckinSleepForTests, dayKey } = await import('../src/checkin.js');
+  const { saveAccounts, withState } = await import('../src/store.js');
+  const sleeps = [];
+  _setCheckinSleepForTests(async (ms) => { sleeps.push(ms); }, () => 0.5);
+  const savedHome = process.env.CREDITDADDY_HOME;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'creditdaddy-db-pool-'));
+  process.env.CREDITDADDY_HOME = home;
+  const restore = stubFetch(async (url) => {
+    const u = String(url);
+    if (u.includes('/quota_balance/detail/')) return mkRes(QUOTA_BALANCE);
+    if (u.includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
+    if (u.includes('/landing/checkin')) return mkRes(CLAIM_OK);
+    throw new Error('unexpected url ' + u);
+  });
+  try {
+    const today = dayKey(Date.now(), 'doubao');
+    await saveAccounts([
+      { id: 'db_memo', name: '豆包已签', provider: 'doubao', token: 'sid=M', lastResult: null },
+      { id: 'db_1', name: '豆包1', provider: 'doubao', token: 'sid=1', lastResult: null },
+      { id: 'db_2', name: '豆包2', provider: 'doubao', token: 'sid=2', lastResult: null },
+      { id: 'db_3', name: '豆包3', provider: 'doubao', token: 'sid=3', lastResult: null },
+    ]);
+    await withState((s) => { s.qoderDailyDone = { db_memo: today }; s.doubaoCooldownUntil = 0; s.doubaoRiskBlocked = null; });
+
+    const r = await runCheckinTick({ product: 'doubao', skipIfCheckedToday: true, includeZcode: false });
+    assert.equal(r.results.length, 4);
+    assert.equal(r.results[0].memoized, true, '已签号应走本地记忆跳过');
+    assert.equal(r.results[1].status, 'checked-in');
+    assert.equal(r.results[2].status, 'checked-in');
+    assert.equal(r.results[3].status, 'checked-in');
+    // 只有 db_1→db_2 与 db_2→db_3 之间各停顿一次，memoized 后不停顿
+    assert.equal(sleeps.length, 2, `期望停顿 2 次，实际 ${JSON.stringify(sleeps)}`);
+    for (const ms of sleeps) assert.ok(ms >= 4000 && ms <= 12000, `停顿必须在 4–12s 范围内，实际 ${ms}`);
+  } finally {
+    restore();
+    _setCheckinSleepForTests(null, null);
+    process.env.CREDITDADDY_HOME = savedHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('豆包轮签防风控：命中 710010702 即停剩余豆包账号、落 15 分钟冷却，且手动单账号不被冷却拦截', async () => {
+  const { runCheckinTick, _setCheckinSleepForTests, dayKey } = await import('../src/checkin.js');
+  const { saveAccounts, loadAccounts, loadState, withState } = await import('../src/store.js');
+  const { _setCdpForTests } = await import('../src/doubaoLocal.js');
+  const sleeps = [];
+  let checkinCalls = 0;
+  _setCheckinSleepForTests(async (ms) => { sleeps.push(ms); }, () => 0);
+  _setCdpForTests(async () => ({ status: 'failed', reason: 'result_unconfirmed' }));
+  const savedHome = process.env.CREDITDADDY_HOME;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'creditdaddy-db-riskstop-'));
+  process.env.CREDITDADDY_HOME = home;
+  const restore = stubFetch(async (url) => {
+    const u = String(url);
+    if (u.includes('/quota_balance/detail/')) return mkRes(QUOTA_BALANCE);
+    if (u.includes('/detail/')) return mkRes(DETAIL_UNSIGNED);
+    if (u.includes('/landing/checkin')) { checkinCalls++; return mkRes(RISK_BODY); }
+    throw new Error('unexpected url ' + u);
+  });
+  try {
+    const prior = { status: 'no-activity', message: '旧状态', amount: 0, at: '2026-12-27T01:00:00.000Z' };
+    await saveAccounts([
+      { id: 'db_a', name: '豆包A', provider: 'doubao', token: 'sid=A', lastResult: null },
+      { id: 'db_b', name: '豆包B', provider: 'doubao', token: 'sid=B', lastResult: prior },
+    ]);
+    await withState((s) => { s.qoderDailyDone = {}; s.doubaoCooldownUntil = 0; s.doubaoRiskBlocked = null; });
+
+    const r1 = await runCheckinTick({ product: 'doubao', skipIfCheckedToday: true, includeZcode: false });
+    assert.equal(checkinCalls, 1, '首号命中风控后不得继续请求第二个豆包账号');
+    assert.equal(sleeps.length, 0, '首号失败即停，后续跳过前不得白等');
+    assert.equal(r1.results[0].riskBlocked, true);
+    assert.equal(r1.results[1].cooldownSkipped, true);
+    assert.equal(r1.results[1].status, 'limited');
+    assert.match(r1.summary, /风控暂停 1/, `汇总应单独计入风控暂停，实际：${r1.summary}`);
+    assert.ok(!/本机限领/.test(r1.summary), `豆包风控暂停不得误计为本机限领，实际：${r1.summary}`);
+
+    // 被跳过的 db_b 不得记入今日已完成 memo，也不得覆盖原本的 lastResult
+    const st1 = await loadState();
+    assert.equal(st1.qoderDailyDone?.db_b, undefined, '冷却跳过不得写成今日已办完');
+    assert.ok(st1.doubaoCooldownUntil > Date.now() + 10 * 60 * 1000, '必须落盘约 15 分钟冷却截止时间');
+    const accs1 = await loadAccounts();
+    assert.equal(accs1.find((a) => a.id === 'db_b').lastResult?.status, 'no-activity', '被跳过账号的原有 lastResult 必须保留');
+
+    // 冷却期内自动轮：两个账号都直接跳过，0 次上游请求
+    const r2 = await runCheckinTick({ product: 'doubao', skipIfCheckedToday: true, includeZcode: false });
+    assert.equal(checkinCalls, 1, '冷却期内自动轮不得再打豆包签到接口');
+    assert.ok(r2.results.every((x) => x.cooldownSkipped === true));
+    assert.match(r2.summary, /风控暂停 2/, `冷却期汇总应计入风控暂停 2，实际：${r2.summary}`);
+    assert.ok(!/本机限领/.test(r2.summary));
+
+    // 冷却期内手动单账号（onlyAccountId）：不受自动轮冷却拦截
+    const r3 = await runCheckinTick({ onlyAccountId: 'db_b', skipIfCheckedToday: false });
+    assert.equal(checkinCalls, 2, '手动单账号必须绕过自动轮冷却');
+    assert.equal(r3.results[0].accountId, 'db_b');
+    assert.equal(r3.results[0].cooldownSkipped, undefined);
+
+    // 单账号当天已风控 ≥3 次：自动轮跳过，手动单账号仍放行（db_b 排首位，单独验证日上限而非本轮停签）
+    const today = dayKey(Date.now(), 'doubao');
+    await saveAccounts([
+      { id: 'db_b', name: '豆包B', provider: 'doubao', token: 'sid=B', lastResult: prior },
+      { id: 'db_a', name: '豆包A', provider: 'doubao', token: 'sid=A', lastResult: null },
+    ]);
+    await withState((s) => {
+      s.doubaoCooldownUntil = 0;
+      s.doubaoRiskBlocked = { day: today, accounts: { db_b: 3 }, at: new Date().toISOString() };
+    });
+    const r4 = await runCheckinTick({ product: 'doubao', skipIfCheckedToday: true, includeZcode: false });
+    const rb4 = r4.results.find((x) => x.accountId === 'db_b');
+    assert.equal(rb4.cooldownSkipped, true, '自动轮单账号风控满 3 次应跳过');
+    assert.match(rb4.message, /3 次/);
+    const r5 = await runCheckinTick({ onlyAccountId: 'db_b', skipIfCheckedToday: false });
+    assert.equal(r5.results[0].cooldownSkipped, undefined, '手动单账号不受自动轮日上限拦截');
+    assert.equal(checkinCalls, 4, 'r4 中 db_a 自动轮一次 + r5 中 db_b 手动一次');
+  } finally {
+    restore();
+    _setCdpForTests(null);
+    _setCheckinSleepForTests(null, null);
     process.env.CREDITDADDY_HOME = savedHome;
     fs.rmSync(home, { recursive: true, force: true });
   }
